@@ -1685,10 +1685,53 @@ async fn messages_create(
 ) -> Response {
     let routed = served_route(&state, &body);
     let resp = messages_create_inner(state, &req_headers, body).await;
+    let resp = to_anthropic_error(resp).await;
     match routed {
         Some((route, model)) => tag_served(resp, &route, &model),
         None => resp,
     }
+}
+
+/// Rewrite woollama's own OpenAI-shaped error responses on `/v1/messages` into Anthropic's
+/// `{"type":"error","error":{"type":"<kind>","message":"..."}}` envelope, preserving status,
+/// headers (e.g. `Retry-After`), and extensions. Relayed upstream responses are untouched.
+async fn to_anthropic_error(resp: Response) -> Response {
+    if resp.status().is_success() || resp.extensions().get::<RelayedFrom>().is_some() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return Response::from_parts(parts, Body::empty()),
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    if val.get("type").and_then(Value::as_str) == Some("error") {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let Some(err) = val.get("error") else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let raw_kind = err.get("type").and_then(Value::as_str).unwrap_or("api_error");
+    let kind = match (parts.status, raw_kind) {
+        (StatusCode::SERVICE_UNAVAILABLE, _) => "overloaded_error",
+        (_, "server_error") => "api_error",
+        (_, "not_found") => "not_found_error",
+        (_, k) => k,
+    };
+    let message = err.get("message").and_then(Value::as_str).unwrap_or("");
+    let out = json!({
+        "type": "error",
+        "error": {"type": kind, "message": message}
+    })
+    .to_string();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Body::from(out))
 }
 
 fn messages_url_for(state: &AppState, provider: &str, inf: &engine::Inferencer) -> Option<String> {
