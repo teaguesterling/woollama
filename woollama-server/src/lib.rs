@@ -1772,7 +1772,15 @@ async fn messages_create_inner(
     }
 
     let mut headers = match inf.auth_headers() {
-        Ok(h) => h,
+        Ok(mut h) => {
+            if provider == "anthropic" {
+                if let Some(bearer) = h.remove("Authorization") {
+                    let key = bearer.strip_prefix("Bearer ").unwrap_or(&bearer).to_string();
+                    h.insert("x-api-key".to_string(), key);
+                }
+            }
+            h
+        }
         Err(e) => return engine_err_response(e),
     };
     headers.extend(extra_headers);
