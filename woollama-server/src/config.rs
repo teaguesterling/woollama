@@ -618,6 +618,11 @@ pub fn load_capabilities() -> Result<HashMap<String, CapabilityMap>, String> {
     parse_capabilities_doc(&doc)
 }
 
+fn parse_capabilities(text: &str) -> Result<HashMap<String, CapabilityMap>, String> {
+    let doc: toml::Value = toml::from_str(text).map_err(|e| format!("inferencers.toml parse error: {e}"))?;
+    parse_capabilities_doc(&doc)
+}
+
 fn parse_capabilities_doc(doc: &toml::Value) -> Result<HashMap<String, CapabilityMap>, String> {
     let mut out = HashMap::new();
     let Some(infs) = doc.get("inferencers").and_then(toml::Value::as_table) else { return Ok(out) };
