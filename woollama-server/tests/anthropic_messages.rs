@@ -256,6 +256,7 @@ base_url = "{dev_url}/openai/v1"
         .post(format!("{base}/v1/messages"))
         .header("anthropic-version", "2023-06-01")
         .header("anthropic-beta", "tools-2024-04-04")
+        .header("x-woollama-caller", "claude-cli")
         .json(&json!({
             "model": "tiiny/qwen3-8b",
             "max_tokens": 128,
@@ -281,6 +282,7 @@ base_url = "{dev_url}/openai/v1"
         assert_eq!(last.headers.get("authorization").map(String::as_str), Some("Bearer dev-secret-key"));
         assert_eq!(last.headers.get("anthropic-version").map(String::as_str), Some("2023-06-01"));
         assert_eq!(last.headers.get("anthropic-beta").map(String::as_str), Some("tools-2024-04-04"));
+        assert_eq!(last.headers.get("x-woollama-caller").map(String::as_str), Some("claude-cli"));
     }
 
     // 2) Virtual `default` resolves to resident `qwen3-8b` (without loading `qwen3-32b`).
@@ -482,7 +484,7 @@ anthropic_base_url = "{dev_url}/anthropic/v1"
 management_url = "{dev_url}"
 parallel = 1
 pool_max = 1
-queue_max = 1
+queue_max = 4
 queue_timeout = 0.5
 load_timeout = 0.05
 "#
