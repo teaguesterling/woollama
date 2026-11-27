@@ -591,3 +591,98 @@ base_url = "{dev_url}/v1"
         Some("2023-06-01")
     );
 }
+
+fn assert_anthropic_error(status: StatusCode, body: &Value, expected_status: u16, expected_type: &str) {
+    assert_eq!(status.as_u16(), expected_status, "unexpected status, body={body}");
+    assert_eq!(body.get("type").and_then(Value::as_str), Some("error"), "expected top-level type=error, body={body}");
+    let err = body.get("error").expect("expected error object");
+    assert_eq!(err.get("type").and_then(Value::as_str), Some(expected_type), "unexpected error.type, body={body}");
+    assert!(
+        err.get("message").and_then(Value::as_str).is_some_and(|m| !m.is_empty()),
+        "expected non-empty error.message, body={body}"
+    );
+}
+
+#[tokio::test]
+async fn woollama_errors_on_v1_messages_use_anthropic_shape() {
+    let _env = ENV.lock().await;
+
+    // 1) Auth fail (401) uses Anthropic error shape.
+    std::env::set_var("WOOLLAMA_TOKEN", "secret-tok");
+    let (auth_base, _auth_cfg) = boot_woollama("", true).await;
+    let client = reqwest::Client::new();
+    let r = client
+        .post(format!("{auth_base}/v1/messages"))
+        .json(&json!({"model": "anthropic/claude-sonnet-4-6", "max_tokens": 8, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let body: Value = r.json().await.unwrap();
+    assert_anthropic_error(status, &body, 401, "authentication_error");
+    std::env::remove_var("WOOLLAMA_TOKEN");
+
+    // 2) Bad model (unknown namespace -> 400) and no device (no anthropic_base_url -> 400).
+    let dev = FakeDevice::new(&["m1"]);
+    dev.hold_ms.store(150, Ordering::SeqCst);
+    let dev_url = spawn_device(dev.clone()).await;
+    let toml_cfg = format!(
+        r#"
+[inferencers.tiiny]
+base_url = "{dev_url}/openai/v1"
+anthropic_base_url = "{dev_url}/anthropic/v1"
+management_url = "{dev_url}"
+parallel = 1
+queue_max = 1
+queue_timeout = 0.05
+
+[inferencers.plain]
+base_url = "{dev_url}/openai/v1"
+"#
+    );
+    let (base, _cfg) = boot_woollama(&toml_cfg, false).await;
+
+    let r = client
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({"model": "nonexistent/foo", "max_tokens": 8, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let body: Value = r.json().await.unwrap();
+    assert_anthropic_error(status, &body, 400, "invalid_request_error");
+
+    let r = client
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({"model": "plain/m1", "max_tokens": 8, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    let body: Value = r.json().await.unwrap();
+    assert_anthropic_error(status, &body, 400, "invalid_request_error");
+
+    // 3) Queue timeout / backpressure (503 + Retry-After) uses Anthropic error shape.
+    let c1 = client.clone();
+    let b1 = base.clone();
+    let t1 = tokio::spawn(async move {
+        c1.post(format!("{b1}/v1/messages"))
+            .json(&json!({"model": "tiiny/m1", "max_tokens": 8, "messages": []}))
+            .send()
+            .await
+            .unwrap()
+    });
+    // Give t1 a moment to enter the single-slot gate.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let r = client
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({"model": "tiiny/m1", "max_tokens": 8, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    let status = r.status();
+    assert!(r.headers().contains_key("retry-after"), "503 must include Retry-After");
+    let body: Value = r.json().await.unwrap();
+    assert_anthropic_error(status, &body, 503, "overloaded_error");
+    let _ = t1.await;
+}
