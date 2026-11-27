@@ -185,6 +185,7 @@ async fn spawn_device(dev: FakeDevice) -> String {
             .route("/api/v1/models/{*rest}", get(handle_mgmt_get).post(handle_mgmt_post))
             .route("/openai/v1/chat/completions", post(handle_chat))
             .route("/anthropic/v1/messages", post(handle_messages))
+            .route("/v1/messages", post(handle_messages))
             .with_state(dev),
     )
     .await
@@ -544,4 +545,49 @@ load_timeout = 0.05
         .await
         .unwrap();
     assert_eq!(r.status(), 502);
+}
+
+#[tokio::test]
+async fn builtin_anthropic_sends_x_api_key_and_anthropic_version() {
+    let _env = ENV.lock().await;
+    std::env::remove_var("WOOLLAMA_TOKEN");
+    std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-test-key");
+
+    let dev = FakeDevice::new(&[]);
+    let dev_url = spawn_device(dev.clone()).await;
+
+    let toml_cfg = format!(
+        r#"
+[inferencers.anthropic]
+base_url = "{dev_url}/v1"
+"#
+    );
+    let (base, _cfg) = boot_woollama(&toml_cfg, false).await;
+    let client = reqwest::Client::new();
+
+    let r = client
+        .post(format!("{base}/v1/messages"))
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "anthropic/claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    let inner = dev.inner.lock().unwrap();
+    let last = inner.requests.last().expect("upstream request recorded");
+    assert_eq!(last.headers.get("x-api-key").map(String::as_str), Some("sk-ant-test-key"));
+    assert!(
+        !last.headers.contains_key("authorization"),
+        "built-in anthropic must not send Authorization: Bearer on /v1/messages, saw {:?}",
+        last.headers
+    );
+    assert_eq!(
+        last.headers.get("anthropic-version").map(String::as_str),
+        Some("2023-06-01")
+    );
 }
