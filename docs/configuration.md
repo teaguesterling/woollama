@@ -466,6 +466,7 @@ model_patterns = ["anthropic/*", "openai/gpt-4*"]
 | Field | Required | Description |
 |---|---|---|
 | `base_url` | ✅ for a new provider | OpenAI-compatible base, **without** `/chat/completions`. |
+| `anthropic_base_url` | — | Native Anthropic Messages base, **without** `/messages`, for `POST /v1/messages` pass-through (e.g. `anthropic_base_url = "http://<device-ip>/v1"` on a Tiiny device, where `POST /v1/messages` answers `401` without a key while `POST /anthropic/v1/messages` is `404`). Supports `${VAR}` expansion. Inferencers without it (other than built-in `anthropic`, which uses `x-api-key` at `<base_url>/messages`) are refused with `400` (`invalid_request_error`) rather than translated. |
 | `api_key_env` | — | **Name** of the env var holding the bearer key (not the key itself). Omit for no-auth (local). |
 | `extra_body` | — | Fields merged into each **orchestration** request (e.g. `temperature`, ollama's `options`). **Not applied to pass-through** — a `<provider>/<model>` request is relayed as the client sent it. Set the field client-side for pass-through; it forwards faithfully. |
 | `models` | — | Static model ids to list in `GET /v1/models` as `<provider>/<id>` (no key needed to *list*). |

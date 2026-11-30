@@ -598,21 +598,33 @@ pub fn serves(caps: &CapabilityMap, model: &str, capability: &str) -> Option<boo
     None
 }
 
-/// Per-inferencer `[inferencers.<name>.capabilities]` tables from `inferencers.toml`.
-/// Missing file, missing section, or a malformed entry ⇒ that inferencer simply has no
-/// declarations, which means "unknown" everywhere and therefore no behaviour change.
-pub fn load_capabilities() -> Result<HashMap<String, CapabilityMap>, String> {
+fn read_inferencers_toml_doc() -> Result<Option<toml::Value>, String> {
     let path = engine::config_dir().join("inferencers.toml");
-    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(HashMap::new()) };
+    let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
     let missing = engine::missing_vars_in_toml(&text);
     if !missing.is_empty() {
         return Err(engine::missing_vars_error("inferencers.toml", &missing));
     }
-    parse_capabilities(&engine::expand_env(&text))
+    let expanded = engine::expand_env(&text);
+    let doc: toml::Value = toml::from_str(&expanded).map_err(|e| format!("inferencers.toml parse error: {e}"))?;
+    Ok(Some(doc))
 }
 
+/// Per-inferencer `[inferencers.<name>.capabilities]` tables from `inferencers.toml`.
+/// Missing file, missing section, or a malformed entry ⇒ that inferencer simply has no
+/// declarations, which means "unknown" everywhere and therefore no behaviour change.
+pub fn load_capabilities() -> Result<HashMap<String, CapabilityMap>, String> {
+    let Some(doc) = read_inferencers_toml_doc()? else { return Ok(HashMap::new()) };
+    parse_capabilities_doc(&doc)
+}
+
+#[cfg(test)]
 fn parse_capabilities(text: &str) -> Result<HashMap<String, CapabilityMap>, String> {
     let doc: toml::Value = toml::from_str(text).map_err(|e| format!("inferencers.toml parse error: {e}"))?;
+    parse_capabilities_doc(&doc)
+}
+
+fn parse_capabilities_doc(doc: &toml::Value) -> Result<HashMap<String, CapabilityMap>, String> {
     let mut out = HashMap::new();
     let Some(infs) = doc.get("inferencers").and_then(toml::Value::as_table) else { return Ok(out) };
     for (name, spec) in infs {
@@ -629,6 +641,28 @@ fn parse_capabilities(text: &str) -> Result<HashMap<String, CapabilityMap>, Stri
         }
         if !map.is_empty() {
             out.insert(name.clone(), map);
+        }
+    }
+    Ok(out)
+}
+
+/// Per-inferencer `anthropic_base_url` entries from `inferencers.toml`.
+///
+/// An inferencer that sets `anthropic_base_url` speaks the Anthropic Messages API natively at
+/// `<anthropic_base_url>/messages`. Inferencers without it (other than built-in `anthropic`)
+/// do not speak `/v1/messages` and are refused with a 4xx rather than translated.
+pub fn load_anthropic_base_urls() -> Result<HashMap<String, String>, String> {
+    let Some(doc) = read_inferencers_toml_doc()? else { return Ok(HashMap::new()) };
+    let mut out = HashMap::new();
+    let Some(infs) = doc.get("inferencers").and_then(toml::Value::as_table) else { return Ok(out) };
+    for (name, spec) in infs {
+        let Some(val) = spec.get("anthropic_base_url") else { continue };
+        let Some(s) = val.as_str() else {
+            return Err(format!("inferencers.toml: [inferencers.{name}] 'anthropic_base_url' must be a string"));
+        };
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.insert(name.clone(), trimmed.to_string());
         }
     }
     Ok(out)

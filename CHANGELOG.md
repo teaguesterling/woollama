@@ -4,6 +4,18 @@
 
 ### Features
 
+- **Native `POST /v1/messages` Anthropic Messages pass-through.** Clients speaking the Anthropic
+  Messages API can now call `POST /v1/messages` with `model = "<provider>/<model>"` and reach
+  devices that serve Anthropic natively without OpenAI translation. Declare
+  `anthropic_base_url` in `inferencers.toml` (base URL without `/messages`) to enable `/v1/messages`
+  for a device route; requests share the same device pool, gate, `default`/alias resolution,
+  capability check, byte-exact SSE relay (including `tool_use`), and `x-woollama-route`/`model`/
+  `caller` logging as `/v1/chat/completions`. The built-in `anthropic` provider forwards to
+  `<base_url>/messages` using `x-api-key` and `anthropic-version`. Inferencers without
+  `anthropic_base_url` return `400` (`invalid_request_error`), and woollama's own errors on
+  `/v1/messages` (auth, bad model, unconfigured route, queue timeout) use the Anthropic
+  `{"type": "error", "error": {"type": "...", "message": "..."}}` envelope.
+
 - **A reply says which route and which model served it.** The body carries only the bare id the
   backend chose, so a client that asked for `device/default` could not tell what answered.
   Replies on `/v1/chat/completions` and `/v1/embeddings` (streamed or not) now carry two headers:

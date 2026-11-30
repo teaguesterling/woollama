@@ -184,6 +184,9 @@ pub struct AppState {
     /// Per-inferencer `[inferencers.<name>.capabilities]` declarations (issue #20). Empty for an
     /// inferencer that declares none, which means "unknown" everywhere and so no behaviour change.
     pub capabilities: HashMap<String, config::CapabilityMap>,
+    /// Per-inferencer `anthropic_base_url` declarations from `inferencers.toml` for native
+    /// `/v1/messages` passthrough.
+    pub anthropic_base_urls: HashMap<String, String>,
     /// The durable conversation handle table (stateful /v1/responses + /v1/conversations).
     pub conversations: Arc<conversations::Conversations>,
     /// An external conversation store (issue #2), wired from mcp.json's
@@ -225,6 +228,10 @@ pub async fn build_state() -> AppState {
     }
     let capabilities = config::load_capabilities().unwrap_or_else(|e| {
         eprintln!("woollamad: capabilities load error: {e}");
+        HashMap::new()
+    });
+    let anthropic_base_urls = config::load_anthropic_base_urls().unwrap_or_else(|e| {
+        eprintln!("woollamad: anthropic_base_urls load error: {e}");
         HashMap::new()
     });
     let specs = config::load_mcp_servers().unwrap_or_else(|e| {
@@ -299,6 +306,7 @@ pub async fn build_state() -> AppState {
         pools,
         mcp_specs: specs,
         capabilities,
+        anthropic_base_urls,
         conversations,
         store,
         managed_agents,
@@ -404,6 +412,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/tools", get(list_tools))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(messages_create))
         .route("/v1/images/generations", post(images_generations))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/responses", post(responses_create))
@@ -1667,6 +1676,173 @@ async fn chat_completions(State(state): State<Arc<AppState>>, Json(body): Json<V
     }
 }
 
+// --- POST /v1/messages (native Anthropic Messages passthrough) ----------------
+
+async fn messages_create(
+    State(state): State<Arc<AppState>>,
+    req_headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let routed = served_route(&state, &body);
+    let resp = messages_create_inner(state, &req_headers, body).await;
+    let resp = to_anthropic_error(resp).await;
+    match routed {
+        Some((route, model)) => tag_served(resp, &route, &model),
+        None => resp,
+    }
+}
+
+/// Rewrite woollama's own OpenAI-shaped error responses on `/v1/messages` into Anthropic's
+/// `{"type":"error","error":{"type":"<kind>","message":"..."}}` envelope, preserving status,
+/// headers (e.g. `Retry-After`), and extensions. Relayed upstream responses are untouched.
+async fn to_anthropic_error(resp: Response) -> Response {
+    if resp.status().is_success() || resp.extensions().get::<RelayedFrom>().is_some() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = match axum::body::to_bytes(body, 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => return Response::from_parts(parts, Body::empty()),
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    if val.get("type").and_then(Value::as_str) == Some("error") {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let Some(err) = val.get("error") else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    let raw_kind = err.get("type").and_then(Value::as_str).unwrap_or("api_error");
+    let kind = match (parts.status, raw_kind) {
+        (StatusCode::SERVICE_UNAVAILABLE, _) => "overloaded_error",
+        (_, "server_error") => "api_error",
+        (_, "not_found") => "not_found_error",
+        (_, k) => k,
+    };
+    let message = err.get("message").and_then(Value::as_str).unwrap_or("");
+    let out = json!({
+        "type": "error",
+        "error": {"type": kind, "message": message}
+    })
+    .to_string();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    Response::from_parts(parts, Body::from(out))
+}
+
+fn messages_url_for(state: &AppState, provider: &str, inf: &engine::Inferencer) -> Option<String> {
+    if let Some(base) = state.anthropic_base_urls.get(provider) {
+        return Some(format!("{}/messages", base.trim_end_matches('/')));
+    }
+    if provider == "anthropic" {
+        return Some(format!("{}/messages", inf.base_url.trim_end_matches('/')));
+    }
+    None
+}
+
+fn anthropic_forward_headers(req_headers: &axum::http::HeaderMap) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Some(v) = req_headers.get("anthropic-version").and_then(|v| v.to_str().ok()) {
+        out.insert("anthropic-version".to_string(), v.to_string());
+    } else {
+        out.insert("anthropic-version".to_string(), "2023-06-01".to_string());
+    }
+    if let Some(v) = req_headers.get("anthropic-beta").and_then(|v| v.to_str().ok()) {
+        out.insert("anthropic-beta".to_string(), v.to_string());
+    }
+    out
+}
+
+async fn messages_create_inner(
+    state: Arc<AppState>,
+    req_headers: &axum::http::HeaderMap,
+    body: Value,
+) -> Response {
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    let provider = model.split('/').next().unwrap_or("");
+    let Some(inf) = state.inferencers.resolve(provider) else {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "unknown model namespace: '{model}'. Use '<provider>/<model>' for a known \
+                 inferencer ({}).",
+                state.inferencers.names().join(", ")
+            ),
+            "invalid_request_error",
+        );
+    };
+
+    let Some(target_url) = messages_url_for(&state, provider, &inf) else {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "inferencer '{provider}' does not speak the Anthropic Messages API natively \
+                 (set 'anthropic_base_url' in inferencers.toml if it does); no translation is \
+                 performed."
+            ),
+            "invalid_request_error",
+        );
+    };
+
+    let bare = model.split_once('/').map_or("", |(_, rest)| rest).to_string();
+    let caps = state.capabilities.get(provider).cloned().unwrap_or_default();
+    if bare != "default" {
+        if let Some(r) = reject_wrong_capability(&caps, &bare, "chat", provider) {
+            return r;
+        }
+    }
+
+    let extra_headers = anthropic_forward_headers(req_headers);
+
+    if inf.management_url.is_some() {
+        if let Some((manager, gate)) = state.pools.get(provider) {
+            return passthrough_pooled_to(
+                target_url,
+                &extra_headers,
+                &inf,
+                &caps,
+                manager,
+                gate,
+                &body,
+                &bare,
+            )
+            .await;
+        }
+    }
+
+    let mut headers = match inf.auth_headers() {
+        Ok(mut h) => {
+            if provider == "anthropic" {
+                if let Some(bearer) = h.remove("Authorization") {
+                    let key = bearer.strip_prefix("Bearer ").unwrap_or(&bearer).to_string();
+                    h.insert("x-api-key".to_string(), key);
+                }
+            }
+            h
+        }
+        Err(e) => return engine_err_response(e),
+    };
+    headers.extend(extra_headers);
+
+    let mut fwd = body.clone();
+    fwd["model"] = json!(bare);
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+
+    if stream {
+        return passthrough_stream_to(target_url, &inf.name, &fwd, &headers).await;
+    }
+
+    fwd["stream"] = json!(false);
+    match forward_post(target_url, &fwd, &headers, 180).await {
+        Ok(resp) => relay_json(resp).await,
+        Err(e) => e.into_response(),
+    }
+}
+
 /// The route and model a `<provider>/<model>` request names, when the provider is a known
 /// inferencer. `woollama/<recipe>` is not a device route, so it is not tagged.
 fn served_route(state: &AppState, body: &Value) -> Option<(String, String)> {
@@ -1971,14 +2147,23 @@ async fn passthrough_stream(
     fwd: &Value,
     headers: &HashMap<String, String>,
 ) -> Response {
-    let resp = match forward_post_stream(inf.chat_url(), fwd, headers).await {
+    passthrough_stream_to(inf.chat_url(), &inf.name, fwd, headers).await
+}
+
+async fn passthrough_stream_to(
+    url: String,
+    inf_name: &str,
+    fwd: &Value,
+    headers: &HashMap<String, String>,
+) -> Response {
+    let resp = match forward_post_stream(url, fwd, headers).await {
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
     if resp.status().as_u16() >= 400 {
         return relay_json(resp).await;
     }
-    let label = format!("{}/{}", inf.name, fwd["model"].as_str().unwrap_or(""));
+    let label = format!("{inf_name}/{}", fwd["model"].as_str().unwrap_or(""));
     relay_sse(resp, label, ())
 }
 
@@ -2148,6 +2333,20 @@ async fn passthrough_pooled(
     body: &Value,
     bare: &str,
 ) -> Response {
+    passthrough_pooled_to(inf.chat_url(), &HashMap::new(), inf, caps, manager, gate, body, bare).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn passthrough_pooled_to(
+    target_url: String,
+    extra_headers: &HashMap<String, String>,
+    inf: &engine::Inferencer,
+    caps: &config::CapabilityMap,
+    manager: &Arc<pool::DeviceModelManager>,
+    gate: &pool::Gate,
+    body: &Value,
+    bare: &str,
+) -> Response {
     // `default` is the ONLY resolution that depends on what the device is running, and it is the
     // one decision that is expensive to get wrong: resolving it against our own bookkeeping 400s
     // with a model loaded, or falls through to the `[virtual]` table and evicts a perfectly good
@@ -2176,10 +2375,13 @@ async fn passthrough_pooled(
         let mut fwd = body.clone();
         fwd["model"] = json!(real);
 
-        let headers = match inf.auth_headers() {
+        let mut headers = match inf.auth_headers() {
             Ok(h) => h,
             Err(e) => return engine_err_response(e),
         };
+        for (k, v) in extra_headers {
+            headers.insert(k.clone(), v.clone());
+        }
 
         let slot = match gate.enter(&real).await {
             Ok(s) => s,
@@ -2198,7 +2400,7 @@ async fn passthrough_pooled(
 
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         if stream {
-            let resp = match forward_post_stream(inf.chat_url(), &fwd, &headers).await {
+            let resp = match forward_post_stream(target_url, &fwd, &headers).await {
                 Ok(r) => r,
                 // The connection failed rather than the backend answering. #38 wired the reload
                 // marker only to a 5xx RESPONSE, so this branch left our residency belief intact and
@@ -2223,7 +2425,7 @@ async fn passthrough_pooled(
         }
 
         fwd["stream"] = json!(false);
-        let result = match forward_post_classified(inf.chat_url(), &fwd, &headers, 180).await {
+        let result = match forward_post_classified(target_url, &fwd, &headers, 180).await {
             Ok(resp) => relay_json_pooled(resp, manager, &real).await,
             // A dropped connection says the same thing more emphatically than a 5xx does: a 5xx can
             // be an ordinary application error from a perfectly healthy model, whereas a connection

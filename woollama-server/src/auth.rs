@@ -112,6 +112,7 @@ pub async fn require_surface_auth(req: Request, next: Next) -> Response {
     // `ConnectInfo<SocketAddr>` is injected by `into_make_service_with_connect_info` on the
     // TCP serve. Absent ⇒ we can't identify the peer ⇒ fail closed (should not happen on the
     // TCP path, but denying is the safe default).
+    let is_anthropic = req.uri().path() == "/v1/messages";
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip().to_string());
     let authorization =
         req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -122,9 +123,17 @@ pub async fn require_surface_auth(req: Request, next: Next) -> Response {
     match reason {
         None => next.run(req).await,
         Some(reason) => {
-            let body = serde_json::json!({
-                "error": {"message": format!("unauthorized: {reason}"), "type": "authentication_error"}
-            });
+            let msg = format!("unauthorized: {reason}");
+            let body = if is_anthropic {
+                serde_json::json!({
+                    "type": "error",
+                    "error": {"type": "authentication_error", "message": msg}
+                })
+            } else {
+                serde_json::json!({
+                    "error": {"message": msg, "type": "authentication_error"}
+                })
+            };
             (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], axum::Json(body))
                 .into_response()
         }
