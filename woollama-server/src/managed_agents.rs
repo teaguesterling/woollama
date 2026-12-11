@@ -122,6 +122,7 @@ impl ManagedAgents {
             )
         })?;
         let client = reqwest::Client::builder()
+            .redirect(woollama_engine::same_origin_redirects!())
             .timeout(std::time::Duration::from_secs(330))
             .build()
             .map_err(|e| ManagedAgentsError(e.to_string()))?;

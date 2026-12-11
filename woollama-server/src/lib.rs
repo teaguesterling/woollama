@@ -553,6 +553,7 @@ async fn forward_post_classified(
     timeout: u64,
 ) -> Result<reqwest::Response, ForwardFailure> {
     let client = reqwest::Client::builder()
+        .redirect(woollama_engine::same_origin_redirects!())
         .timeout(Duration::from_secs(timeout))
         .build()
         // Our own failure to build a client says nothing about the model.
@@ -570,6 +571,7 @@ async fn forward_post_stream(
     headers: &HashMap<String, String>,
 ) -> Result<reqwest::Response, ForwardFailure> {
     let client = reqwest::Client::builder()
+        .redirect(woollama_engine::same_origin_redirects!())
         .connect_timeout(engine::STREAM_CONNECT_TIMEOUT)
         .read_timeout(engine::stream_idle_timeout())
         .build()
@@ -1096,7 +1098,7 @@ async fn native_stream(
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    if resp.status().as_u16() >= 400 {
+    if !resp.status().is_success() {
         return relay_json(resp).await;
     }
     let model = model.to_string();
@@ -1463,7 +1465,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
 /// all). Errors (missing key / unreachable / non-200) are the caller's cue to skip.
 async fn discover_models(inf: &engine::Inferencer) -> Result<Vec<String>, ()> {
     let headers = inf.auth_headers().map_err(|_| ())?;
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|_| ())?;
+    let client = reqwest::Client::builder().redirect(woollama_engine::same_origin_redirects!()).timeout(Duration::from_secs(10)).build().map_err(|_| ())?;
     let mut rb = client.get(format!("{}/models", inf.base_url.trim_end_matches('/')));
     for (k, v) in &headers {
         rb = rb.header(k, v);
@@ -2133,7 +2135,7 @@ async fn passthrough_native(
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    if resp.status().as_u16() >= 400 {
+    if !resp.status().is_success() {
         return relay_json(resp).await;
     }
     match resp.json::<Value>().await {
@@ -2160,7 +2162,7 @@ async fn passthrough_stream_to(
         Ok(r) => r,
         Err(e) => return e.into_response(),
     };
-    if resp.status().as_u16() >= 400 {
+    if !resp.status().is_success() {
         return relay_json(resp).await;
     }
     let label = format!("{inf_name}/{}", fwd["model"].as_str().unwrap_or(""));
@@ -2413,7 +2415,7 @@ async fn passthrough_pooled_to(
                     return e.into_response();
                 }
             };
-            if resp.status().as_u16() >= 400 {
+            if !resp.status().is_success() {
                 // The backend just refused, possibly because the model was dropped from under us (#38).
                 return relay_json_pooled(resp, manager, &real).await;
             }

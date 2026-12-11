@@ -282,9 +282,10 @@ impl RestBackend {
     ) -> RestBackend {
         let base = base_url.trim_end_matches('/');
         let client = reqwest::Client::builder()
+            .redirect(woollama_engine::same_origin_redirects!())
             .timeout(Duration::from_secs_f64(30.0))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("could not build the device HTTP client");
         RestBackend {
             client,
             running: compile_endpoint(base, default_headers, running, reqwest::Method::GET),
@@ -508,9 +509,10 @@ impl OllamaBackend {
     /// `Some(...)` when resolved from a config `ProtocolSpec::Ollama { keep_alive }`.
     pub fn new(base_url: String, keep_alive: Option<String>) -> OllamaBackend {
         let client = reqwest::Client::builder()
+            .redirect(woollama_engine::same_origin_redirects!())
             .timeout(Duration::from_secs_f64(30.0))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("could not build the device HTTP client");
         OllamaBackend { client, base_url: base_url.trim_end_matches('/').to_string(), keep_alive }
     }
 

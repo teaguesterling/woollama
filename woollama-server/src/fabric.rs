@@ -86,6 +86,7 @@ impl FabricBackend {
     /// logged and degrade to `None` (the router still starts; `/fabric/*` then 503s).
     pub async fn connect(cfg: FabricConfig) -> Option<std::sync::Arc<FabricBackend>> {
         let client = reqwest::Client::builder()
+            .redirect(woollama_engine::same_origin_redirects!())
             .connect_timeout(Duration::from_secs(5))
             .build()
             .ok()?;
