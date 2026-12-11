@@ -145,6 +145,7 @@ fn http_transport(spec: &HttpSpec) -> Result<StreamableHttpClientTransport<reqwe
     // and the daemon would never start — defeating the logged-and-skipped contract every other
     // downstream failure honours. Build fallibly and let it be one skipped server.
     let client = reqwest::Client::builder()
+        .redirect(woollama_engine::same_origin_redirects!())
         .build()
         .map_err(|e| format!("could not build the HTTP client for this downstream: {e}"))?;
     Ok(StreamableHttpClientTransport::with_client(client, config))

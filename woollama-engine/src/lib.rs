@@ -282,10 +282,30 @@ pub fn stream_idle_timeout_for(v: Option<&str>) -> Duration {
     Duration::from_secs_f64(secs)
 }
 
+/// The redirect policy for every HTTP client woollama builds: follow a redirect only within the
+/// origin (scheme, host, port) of the original request, up to reqwest's usual limit. A 307 or 308
+/// re-sends the body, so following one elsewhere hands the user's prompt to whatever address the
+/// backend names. A refused redirect reaches the caller as the 3xx itself.
+///
+/// A macro, not a function: the engine is on reqwest 0.12 and woollama-server on 0.13.
+#[macro_export]
+macro_rules! same_origin_redirects {
+    () => {
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().first().is_some_and(|first| first.origin() == attempt.url().origin()) {
+                reqwest::redirect::Policy::default().redirect(attempt)
+            } else {
+                attempt.stop()
+            }
+        })
+    };
+}
+
 /// The HTTP client for a streaming forward. (The engine's own: it is on reqwest 0.12 and
 /// woollama-server is on 0.13, so the server builds its own client from the same settings.)
 fn streaming_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
+        .redirect(same_origin_redirects!())
         .connect_timeout(STREAM_CONNECT_TIMEOUT)
         .read_timeout(stream_idle_timeout())
         .build()
@@ -386,6 +406,7 @@ fn parse_response(data: &Value, native: bool) -> Result<String, String> {
 /// Run one stateless turn and return the assistant text (async).
 pub async fn run_complete(req: Request) -> Result<String, EngineError> {
     let client = reqwest::Client::builder()
+        .redirect(same_origin_redirects!())
         .timeout(Duration::from_secs(req.timeout))
         .build()
         .map_err(|e| EngineError::new(e.to_string(), "server_error", 502))?;
@@ -395,7 +416,7 @@ pub async fn run_complete(req: Request) -> Result<String, EngineError> {
     }
     let resp = rb.send().await.map_err(|e| EngineError::new(e.to_string(), "server_error", 502))?;
     // Preserve the real upstream status + body — don't collapse 401/429/503 to a generic 502.
-    if resp.status().as_u16() >= 400 {
+    if !resp.status().is_success() {
         let status = resp.status().as_u16() as i64;
         let body = resp.text().await.unwrap_or_default();
         return Err(EngineError::with_payload(
@@ -409,6 +430,7 @@ pub async fn run_complete(req: Request) -> Result<String, EngineError> {
 /// Synchronous variant — for non-async embedders. Blocks the calling thread.
 pub fn run_complete_blocking(req: Request) -> Result<String, EngineError> {
     let client = reqwest::blocking::Client::builder()
+        .redirect(same_origin_redirects!())
         .timeout(Duration::from_secs(req.timeout))
         .build()
         .map_err(|e| EngineError::new(e.to_string(), "server_error", 502))?;
@@ -418,7 +440,7 @@ pub fn run_complete_blocking(req: Request) -> Result<String, EngineError> {
     }
     let resp = rb.send().map_err(|e| EngineError::new(e.to_string(), "server_error", 502))?;
     // Preserve the real upstream status + body — don't collapse 401/429/503 to a generic 502.
-    if resp.status().as_u16() >= 400 {
+    if !resp.status().is_success() {
         let status = resp.status().as_u16() as i64;
         let body = resp.text().unwrap_or_default();
         return Err(EngineError::with_payload(
@@ -1209,7 +1231,10 @@ pub fn events_stream(setup: Setup, stream_mode: bool) -> impl Stream<Item = Resu
         let built = if stream_mode {
             streaming_client()
         } else {
-            reqwest::Client::builder().timeout(Duration::from_secs(180)).build()
+            reqwest::Client::builder()
+                .redirect(same_origin_redirects!())
+                .timeout(Duration::from_secs(180))
+                .build()
         };
         let client = match built {
             Ok(c) => c,
@@ -1228,9 +1253,9 @@ pub fn events_stream(setup: Setup, stream_mode: bool) -> impl Stream<Item = Resu
                 Ok(r) => r,
                 Err(e) => { yield Err(EngineError::new(e.to_string(), "server_error", 502)); return; }
             };
-            // Preserve the real upstream status + body for any 4xx/5xx (don't collapse to 502);
+            // Preserve the real upstream status + body for any non-2xx (don't collapse to 502);
             // hoisted so it covers BOTH the streaming and non-streaming branches below.
-            if resp.status().as_u16() >= 400 {
+            if !resp.status().is_success() {
                 let status = resp.status().as_u16() as i64;
                 let err_body = resp.text().await.unwrap_or_default();
                 yield Err(EngineError::with_payload("inferencer error", "server_error", status,
@@ -1377,7 +1402,7 @@ pub fn complete_stream_events(req: Request) -> impl Stream<Item = Result<String,
             Ok(r) => r,
             Err(e) => { yield Err(EngineError::new(e.to_string(), "server_error", 502)); return; }
         };
-        if resp.status().as_u16() >= 400 {
+        if !resp.status().is_success() {
             let status = resp.status().as_u16() as i64;
             let body = resp.text().await.unwrap_or_default();
             yield Err(EngineError::with_payload("inferencer error", "server_error", status,

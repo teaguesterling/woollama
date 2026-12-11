@@ -325,7 +325,7 @@ impl HttpStoreProvider {
             "upstream_error",
             502,
         );
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| fail(e.to_string()))?;
+        let client = reqwest::Client::builder().redirect(woollama_engine::same_origin_redirects!()).timeout(Duration::from_secs(30)).build().map_err(|e| fail(e.to_string()))?;
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         let mut rb = client.request(m, format!("{}{path}", self.base));
         if let Some(b) = body {

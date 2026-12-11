@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Security
+
+- **A redirect to another origin is no longer followed.** A backend that answered `307` or `308`
+  made woollama send the whole request body, prompt included, to the address in `Location`. Every
+  HTTP client in `woollama-engine` and `woollamad` now follows a redirect only when scheme, host
+  and port match the original request. Otherwise the caller gets the `3xx` as an error. A
+  `base_url` that depends on a redirect to another origin (for example `http` to `https`) must be
+  changed to the final address.
+
 ### Features
 
 - **Native `POST /v1/messages` Anthropic Messages pass-through.** Clients speaking the Anthropic
