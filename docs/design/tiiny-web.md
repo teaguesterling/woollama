@@ -1,0 +1,48 @@
+# Tiiny web UI, v1 (read-only)
+
+A phone-friendly page, served by `woollamad`, that lists each Tiiny device and its models.
+v1 reads. It never loads, unloads, updates, downloads, imports or deletes.
+
+## Devices: no new config
+
+A device is an inferencer that already declares `management_url` with the built-in `device`
+protocol (`management_protocol` unset or `"device"`). Pooling already uses these entries.
+The page lists them. To add a device, add an inferencer; the page shows this snippet:
+
+```toml
+[inferencers.mydevice]
+base_url = "http://HOST_OR_IP:8800/v1"
+management_url = "http://HOST_OR_IP:8800"
+api_key_env = "MYDEVICE_KEY"      # NAME of an env var; the key is never in the file
+```
+
+Why no runtime add-device form: the config is read at start. Writing it from a web page
+needs a config writer and a reload. That is v2 work, if wanted.
+
+## Keys
+
+The key comes from `api_key_env`, through `Inferencer::auth_headers()`, the same call the
+chat path uses. The server adds the header. No endpoint returns a key, a header or the env
+var's value. Errors name the env var, never its value.
+
+## Endpoints (all GET)
+
+| Path | Returns |
+|---|---|
+| `/tiiny/` | The page (one HTML file, embedded in the binary; no CDN) |
+| `/tiiny/api/devices` | `{devices:[{name, management_url, ok, error?, npu_used?, loaded_count?, loading_count?, installed_count?, update_count?}]}`. One short call per device, in parallel |
+| `/tiiny/api/devices/{name}/models` | `{name, models:[...], error?}` |
+
+A model row: `id`, `name`, `type`, `npu_usage`, `version`, `source`, `installed`, `loaded`,
+`loading`, `update_available`. `installed:false` rows come from the catalog.
+`loaded` means the instance `status` is `running`; `loading` is a separate flag. `update_available` is
+the row's `need_update` bool; it is `null` (and `update_count` is `null`, the page says "unknown") when a
+row has no such bool. Absence is never shown as 0. There is no alias field on the device.
+Device calls used: `GET /api/v1/models/` (installed), `/models/running` (`instances.running[]`
+carries `npu_usage` and `status`), `/models/online_models` (catalog). Each has a 5 s timeout.
+A failed catalog call does not hide the installed list: it sets `catalog_error`.
+A device that is offline gives `ok:false` and an `error` for that device only.
+
+Shapes come from the references, not guesses: `/models/` rows from homelab `tiiny/tests/fixtures/models.json`
+(integer `version`, `need_update`), `/running` from tinyOSWeb `types.go:RunningInstance`. The catalog row
+shape has no recorded sample; it is read with the installed-row fields. Unknown shapes show as missing columns.

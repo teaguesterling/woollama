@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tiiny devices · woollama</title>
+<style>
+:root{--bg:#f6f7f9;--fg:#1b1f24;--mut:#667;--card:#fff;--bd:#d8dce2;--ac:#2457c5;--bad:#b3261e;--ok:#1b7f3b}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1318;--fg:#e4e8ee;--mut:#98a2b0;--card:#181e26;--bd:#2c3440;--ac:#7aa2ff;--bad:#ff8a80;--ok:#6fd48b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.4 system-ui,sans-serif;padding:12px;max-width:960px;margin-inline:auto}
+h1{font-size:1.2rem;margin:.2em 0 .6em}h2{font-size:1.05rem;margin:0}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px;margin-bottom:14px}
+.row{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:baseline;color:var(--mut)}
+.bad{color:var(--bad)}.ok{color:var(--ok)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0}
+button.chip{min-height:36px;padding:0 12px;border:1px solid var(--bd);border-radius:18px;background:none;color:var(--fg);font:inherit}
+button.chip[aria-pressed=true]{background:var(--ac);color:var(--bg);border-color:var(--ac)}
+.wrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;padding:6px 8px;border-top:1px solid var(--bd);vertical-align:top}
+th{color:var(--mut);font-weight:600;font-size:.85rem}
+td.id{word-break:break-word}
+.tag{font-size:.75rem;border:1px solid var(--bd);border-radius:4px;padding:0 5px;margin-left:4px}
+pre{overflow-x:auto;background:var(--bg);padding:8px;border-radius:6px}
+</style></head><body>
+<h1>Tiiny devices</h1>
+<div id="devs">Loading…</div>
+<details class="card"><summary>Add a device</summary>
+<p>A device is an inferencer with a <code>management_url</code>. Add this to <code>inferencers.toml</code> and restart woollamad. The key stays in an environment variable.</p>
+<pre>[inferencers.mydevice]
+base_url = "http://HOST_OR_IP:8800/v1"
+management_url = "http://HOST_OR_IP:8800"
+api_key_env = "MYDEVICE_KEY"</pre></details>
+<script>
+const $=(t,p={},...k)=>{const e=document.createElement(t);for(const[a,v]of Object.entries(p))a in e?e[a]=v:e.setAttribute(a,v);e.append(...k);return e};
+const FILTERS=[["all","All",()=>true],["installed","Installed",m=>m.installed],["loaded","Loaded",m=>m.loaded],["updates","Updates",m=>m.update_available===true],["catalog","Catalog",m=>!m.installed]];
+async function j(u){const r=await fetch(u);if(!r.ok)throw new Error(r.status);return r.json()}
+function card(d){
+  const root=$("section",{className:"card"});
+  const head=$("div",{className:"row"},$("h2",{},d.name));
+  if(d.ok)head.append($("span",{className:"ok"},"online"),`NPU ${Math.round(d.npu_used)}%`,`${d.installed_count} installed`,`${d.loaded_count} loaded`,...(d.loading_count?[`${d.loading_count} loading`]:[]),d.update_count==null?"updates unknown":`${d.update_count} updates`);
+  else head.append($("span",{className:"bad"},"error: "+d.error));
+  root.append(head);
+  if(!d.ok)return root;
+  const body=$("div",{},"Loading models…");root.append(body);
+  j(`/tiiny/api/devices/${encodeURIComponent(d.name)}/models`).then(r=>{
+    if(r.error){body.replaceChildren($("span",{className:"bad"},r.error));return}
+    let cur="installed";const chips=$("div",{className:"chips"}),wrap=$("div",{className:"wrap"});
+    const note=r.catalog_error?$("div",{className:"bad"},r.catalog_error):"";
+    const draw=()=>{
+      for(const b of chips.children)b.setAttribute("aria-pressed",b.dataset.k===cur);
+      const f=FILTERS.find(x=>x[0]===cur)[2],rows=r.models.filter(f);
+      const t=$("table",{},$("thead",{},$("tr",{},...["Model","Type","NPU","Version"].map(h=>$("th",{},h)))));
+      const tb=$("tbody");
+      for(const m of rows){const id=$("td",{className:"id"},m.name||m.id);
+        if(m.loaded)id.append($("span",{className:"tag ok"},"loaded"));
+        if(m.loading)id.append($("span",{className:"tag"},"loading"));
+        if(m.update_available===true)id.append($("span",{className:"tag"},"update"));
+        tb.append($("tr",{},id,$("td",{},m.type||""),$("td",{},m.npu_usage==null?"":Math.round(m.npu_usage)+"%"),$("td",{},m.version||"")))}
+      if(!rows.length)tb.append($("tr",{},$("td",{colSpan:4},"none")));
+      t.append(tb);wrap.replaceChildren(t)};
+    for(const[k,l,f]of FILTERS){const b=$("button",{className:"chip",type:"button"},`${l} ${k==="updates"&&r.models.some(m=>m.installed&&m.update_available==null)?"?":r.models.filter(f).length}`);b.dataset.k=k;b.onclick=()=>{cur=k;draw()};chips.append(b)}
+    body.replaceChildren(note,chips,wrap);draw();
+  }).catch(e=>body.replaceChildren($("span",{className:"bad"},"models: "+e.message)));
+  return root;
+}
+j("/tiiny/api/devices").then(r=>{
+  const el=document.getElementById("devs");
+  el.replaceChildren(...(r.devices.length?r.devices.map(card):[$("p",{},"No devices configured. See \"Add a device\" below.")]));
+}).catch(e=>{document.getElementById("devs").textContent="Failed to load devices: "+e.message});
+</script></body></html>

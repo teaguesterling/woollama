@@ -46,6 +46,7 @@ mod ollama_native;
 mod pattern_backend;
 pub mod pool;
 mod responses;
+mod tiiny;
 
 use mcp_surface::WoollamaMcp;
 use pattern_backend::PatternBackend;
@@ -421,11 +422,15 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/conversations/{conv_id}/items", get(conversations_items))
         .route("/w1/patterns", get(w1_patterns))
         .route("/w1/patterns/{name}/render", post(w1_render))
-        .route("/w1/patterns/{name}/run", post(w1_run));
+        .route("/w1/patterns/{name}/run", post(w1_run))
+        .route("/tiiny", get(|| async { axum::response::Redirect::permanent("/tiiny/") }))
+        .route("/tiiny/", get(tiiny::page))
+        .route("/tiiny/api/devices", get(tiiny::devices_api))
+        .route("/tiiny/api/devices/{name}/models", get(tiiny::models_api));
     // Mount a transparent reverse-proxy at `/{id}/*` for each backend that offers one — the id
     // comes from `backend.id()`, so no backend name is hardcoded here. Reserved prefixes are
     // skipped so a backend can't shadow woollama's own surface.
-    const RESERVED: &[&str] = &["v1", "w1", "mcp"];
+    const RESERVED: &[&str] = &["v1", "w1", "mcp", "tiiny"];
     for b in &state.pattern_backends {
         let id = b.id();
         if !b.proxies() {
