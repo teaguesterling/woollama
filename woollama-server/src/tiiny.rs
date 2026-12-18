@@ -52,17 +52,12 @@ async fn get_json(c: &reqwest::Client, base: &str, path: &str, h: &HashMap<Strin
     r.json().await.map_err(|_| "device sent invalid JSON".to_string())
 }
 
-/// The array inside a list response: a bare array, or under `data`/`models`/`items`.
+/// The array inside a list response: a bare array, or under `data` (both references accept both).
 fn items(v: &Value) -> Vec<&Value> {
     if let Some(a) = v.as_array() {
         return a.iter().collect();
     }
-    for k in ["data", "models", "items"] {
-        if let Some(a) = v.get(k).and_then(Value::as_array) {
-            return a.iter().collect();
-        }
-    }
-    Vec::new()
+    v.get("data").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default()
 }
 
 fn s<'a>(m: &'a Value, keys: &[&str]) -> Option<&'a str> {
@@ -73,38 +68,30 @@ fn model_id(m: &Value) -> Option<&str> {
     s(m, &["model_id", "fullname", "id", "name"])
 }
 
-fn truthy(m: &Value, keys: &[&str]) -> bool {
-    keys.iter().any(|k| match m.get(*k) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(t)) => t.eq_ignore_ascii_case("true"),
-        _ => false,
-    })
+/// `need_update`: the only update field there is. It is a bool on each row of `GET /models/`
+/// (homelab `tiiny/update-check.py:28-57`). Anything else is "unknown", never `false`.
+fn need_update(m: &Value) -> Option<bool> {
+    m.get("need_update").and_then(Value::as_bool)
 }
 
-fn alias_of(m: &Value) -> Option<String> {
-    if let Some(a) = s(m, &["alias"]) {
-        return Some(a.to_string());
+/// `version` is an integer on the device (e.g. 20261110); show it as text.
+fn version(m: &Value) -> Option<String> {
+    match m.get("version")? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(t) if !t.is_empty() => Some(t.clone()),
+        _ => None,
     }
-    let list = m.get("aliases")?.as_array()?;
-    let v: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
-    (!v.is_empty()).then(|| v.join(", "))
 }
 
-/// What is loaded: id -> (npu_usage, alias). Reads `instances.running[]` (objects) and the bare
-/// `running[]` ids, so a response that carries only one of them still works.
-fn loaded(running: &Value) -> HashMap<String, (Option<f64>, Option<String>)> {
+/// What the NPU holds, from `instances.running[]`: id -> (npu_usage, status).
+/// The instance `status` is "loading" until "running" (tinyOSWeb `types.go:RunningInstance`), so a
+/// loading model is not loaded. The bare `running[]` id list has no status and is not read.
+fn instances(running: &Value) -> HashMap<String, (Option<f64>, Option<String>)> {
     let mut out = HashMap::new();
-    if let Some(a) = running.get("running").and_then(Value::as_array) {
-        for x in a {
-            if let Some(id) = x.as_str().or_else(|| model_id(x)) {
-                out.entry(id.to_string()).or_insert((None, None));
-            }
-        }
-    }
     if let Some(a) = running.pointer("/instances/running").and_then(Value::as_array) {
         for x in a {
-            if let Some(id) = model_id(x) {
-                out.insert(id.to_string(), (x.get("npu_usage").and_then(Value::as_f64), alias_of(x)));
+            if let Some(id) = x.get("model_id").and_then(Value::as_str) {
+                out.insert(id.to_string(), (x.get("npu_usage").and_then(Value::as_f64), x.get("status").and_then(Value::as_str).map(str::to_string)));
             }
         }
     }
@@ -113,7 +100,7 @@ fn loaded(running: &Value) -> HashMap<String, (Option<f64>, Option<String>)> {
 
 /// Merge installed + loaded + catalog into rows. Installed first, then catalog-only rows.
 pub(crate) fn build_rows(installed: &Value, running: &Value, catalog: Option<&Value>) -> Vec<Value> {
-    let load = loaded(running);
+    let load = instances(running);
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
     for m in items(installed) {
@@ -122,17 +109,18 @@ pub(crate) fn build_rows(installed: &Value, running: &Value, catalog: Option<&Va
             continue;
         }
         let l = load.get(id);
+        let status = l.and_then(|x| x.1.as_deref());
         rows.push(json!({
             "id": id,
             "name": s(m, &["name", "display_name"]).unwrap_or(id),
-            "type": s(m, &["type", "model_type"]),
+            "type": s(m, &["type"]),
             "npu_usage": l.and_then(|x| x.0).or_else(|| m.get("npu_usage").and_then(Value::as_f64)),
-            "version": s(m, &["version"]),
+            "version": version(m),
             "source": s(m, &["source"]),
             "installed": true,
-            "loaded": l.is_some(),
-            "alias": l.and_then(|x| x.1.clone()).or_else(|| alias_of(m)),
-            "update_available": truthy(m, &["update_available", "UpdateAvailable", "has_update"]),
+            "loaded": status == Some("running"),
+            "loading": status == Some("loading"),
+            "update_available": need_update(m),
         }));
     }
     if let Some(cat) = catalog {
@@ -144,13 +132,13 @@ pub(crate) fn build_rows(installed: &Value, running: &Value, catalog: Option<&Va
             rows.push(json!({
                 "id": id,
                 "name": s(m, &["name", "display_name"]).unwrap_or(id),
-                "type": s(m, &["type", "model_type"]),
+                "type": s(m, &["type"]),
                 "npu_usage": m.get("npu_usage").and_then(Value::as_f64),
-                "version": s(m, &["version"]),
+                "version": version(m),
                 "source": s(m, &["source"]),
                 "installed": false,
                 "loaded": false,
-                "alias": null,
+                "loading": false,
                 "update_available": false,
             }));
         }
@@ -195,7 +183,14 @@ pub(crate) async fn devices_api(State(state): State<Arc<AppState>>) -> Response 
                 o["ok"] = json!(true);
                 o["installed_count"] = json!(on("installed"));
                 o["loaded_count"] = json!(on("loaded"));
-                o["update_count"] = json!(on("update_available"));
+                o["loading_count"] = json!(on("loading"));
+                // Unknown (null) unless every installed row says; absence is not "0 updates".
+                let inst: Vec<&Value> = rows.iter().filter(|r| r["installed"] == true).collect();
+                o["update_count"] = if !inst.is_empty() && inst.iter().all(|r| r["update_available"].is_boolean()) {
+                    json!(inst.iter().filter(|r| r["update_available"] == true).count())
+                } else {
+                    Value::Null
+                };
                 o["npu_used"] = json!(npu);
             }
             Err(e) => {

@@ -32,12 +32,12 @@ management_url = "http://HOST_OR_IP:8800"
 api_key_env = "MYDEVICE_KEY"</pre></details>
 <script>
 const $=(t,p={},...k)=>{const e=document.createElement(t);for(const[a,v]of Object.entries(p))a in e?e[a]=v:e.setAttribute(a,v);e.append(...k);return e};
-const FILTERS=[["all","All",()=>true],["installed","Installed",m=>m.installed],["loaded","Loaded",m=>m.loaded],["updates","Updates",m=>m.update_available],["catalog","Catalog",m=>!m.installed]];
+const FILTERS=[["all","All",()=>true],["installed","Installed",m=>m.installed],["loaded","Loaded",m=>m.loaded],["updates","Updates",m=>m.update_available===true],["catalog","Catalog",m=>!m.installed]];
 async function j(u){const r=await fetch(u);if(!r.ok)throw new Error(r.status);return r.json()}
 function card(d){
   const root=$("section",{className:"card"});
   const head=$("div",{className:"row"},$("h2",{},d.name));
-  if(d.ok)head.append($("span",{className:"ok"},"online"),`NPU ${Math.round(d.npu_used)}%`,`${d.installed_count} installed`,`${d.loaded_count} loaded`,`${d.update_count} updates`);
+  if(d.ok)head.append($("span",{className:"ok"},"online"),`NPU ${Math.round(d.npu_used)}%`,`${d.installed_count} installed`,`${d.loaded_count} loaded`,...(d.loading_count?[`${d.loading_count} loading`]:[]),d.update_count==null?"updates unknown":`${d.update_count} updates`);
   else head.append($("span",{className:"bad"},"error: "+d.error));
   root.append(head);
   if(!d.ok)return root;
@@ -52,12 +52,13 @@ function card(d){
       const t=$("table",{},$("thead",{},$("tr",{},...["Model","Type","NPU","Version"].map(h=>$("th",{},h)))));
       const tb=$("tbody");
       for(const m of rows){const id=$("td",{className:"id"},m.name||m.id);
-        if(m.loaded)id.append($("span",{className:"tag ok"},"loaded"+(m.alias?" · "+m.alias:"")));
-        if(m.update_available)id.append($("span",{className:"tag"},"update"));
+        if(m.loaded)id.append($("span",{className:"tag ok"},"loaded"));
+        if(m.loading)id.append($("span",{className:"tag"},"loading"));
+        if(m.update_available===true)id.append($("span",{className:"tag"},"update"));
         tb.append($("tr",{},id,$("td",{},m.type||""),$("td",{},m.npu_usage==null?"":Math.round(m.npu_usage)+"%"),$("td",{},m.version||"")))}
       if(!rows.length)tb.append($("tr",{},$("td",{colSpan:4},"none")));
       t.append(tb);wrap.replaceChildren(t)};
-    for(const[k,l,f]of FILTERS){const b=$("button",{className:"chip",type:"button"},`${l} ${r.models.filter(f).length}`);b.dataset.k=k;b.onclick=()=>{cur=k;draw()};chips.append(b)}
+    for(const[k,l,f]of FILTERS){const b=$("button",{className:"chip",type:"button"},`${l} ${k==="updates"&&r.models.some(m=>m.installed&&m.update_available==null)?"?":r.models.filter(f).length}`);b.dataset.k=k;b.onclick=()=>{cur=k;draw()};chips.append(b)}
     body.replaceChildren(note,chips,wrap);draw();
   }).catch(e=>body.replaceChildren($("span",{className:"bad"},"models: "+e.message)));
   return root;

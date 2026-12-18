@@ -30,31 +30,19 @@ var's value. Errors name the env var, never its value.
 | Path | Returns |
 |---|---|
 | `/tiiny/` | The page (one HTML file, embedded in the binary; no CDN) |
-| `/tiiny/api/devices` | `{devices:[{name, management_url, ok, error?, npu_used?, loaded_count?, installed_count?}]}`. One short call per device, in parallel |
+| `/tiiny/api/devices` | `{devices:[{name, management_url, ok, error?, npu_used?, loaded_count?, loading_count?, installed_count?, update_count?}]}`. One short call per device, in parallel |
 | `/tiiny/api/devices/{name}/models` | `{name, models:[...], error?}` |
 
 A model row: `id`, `name`, `type`, `npu_usage`, `version`, `source`, `installed`, `loaded`,
-`alias`, `update_available`. `installed:false` rows come from the catalog.
-Device calls used: `GET /api/v1/models/` (installed), `/models/running` (loaded; `instances.running[]`
-carries `npu_usage`), `/models/online_models` (catalog). Each has a 5 s timeout.
+`loading`, `update_available`. `installed:false` rows come from the catalog.
+`loaded` means the instance `status` is `running`; `loading` is a separate flag. `update_available` is
+the row's `need_update` bool; it is `null` (and `update_count` is `null`, the page says "unknown") when a
+row has no such bool. Absence is never shown as 0. There is no alias field on the device.
+Device calls used: `GET /api/v1/models/` (installed), `/models/running` (`instances.running[]`
+carries `npu_usage` and `status`), `/models/online_models` (catalog). Each has a 5 s timeout.
 A failed catalog call does not hide the installed list: it sets `catalog_error`.
 A device that is offline gives `ok:false` and an `error` for that device only.
 
-Shape caveat: field names are read tolerantly (`model_id`/`fullname`/`id`, `npu_usage`, `update_available`).
-The recorded survey is CLI tables, not API JSON. Unknown shapes show as missing columns, not as errors.
-
-## Page
-
-Device cards (name, NPU used, counts, error), then a model table per device with filter chips:
-installed, loaded, updates, catalog. Works at 390 px; light and dark through `prefers-color-scheme`.
-
-## v2
-
-Load, unload, update, download (with progress), delete; add-device with a config writer;
-Awareness of the one-holder device licence that Slurm jobs take (a unit wedges under concurrent load).
-
-## Access
-
-`/tiiny/*` sits behind the existing surface gate (loopback only, or `WOOLLAMA_TOKEN`).
-With a token set, a phone browser cannot send the bearer header, so the page does not load.
-v1 is for a loopback or reverse-proxy setup. Browser-side auth is open for v2.
+Shapes come from the references, not guesses: `/models/` rows from homelab `tiiny/tests/fixtures/models.json`
+(integer `version`, `need_update`), `/running` from tinyOSWeb `types.go:RunningInstance`. The catalog row
+shape has no recorded sample; it is read with the installed-row fields. Unknown shapes show as missing columns.
