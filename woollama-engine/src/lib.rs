@@ -117,7 +117,7 @@ pub struct Inferencer {
     /// A short note the Tiiny web page shows on the device's card. Display only.
     pub note: Option<String>,
     /// The Slurm license that guards the device (for example `tiiny-dev`). The web page
-    /// reads its state, read-only, for a holder badge. Never inherited from a built-in.
+    /// reads its state from `slurm-licenses.json` in the config dir, for a held/free badge. Never inherited from a built-in.
     pub license: Option<String>,
 }
 

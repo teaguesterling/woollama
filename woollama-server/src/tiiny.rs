@@ -200,50 +200,28 @@ async fn collect(inf: &engine::Inferencer, with_catalog: bool) -> Result<(Vec<Va
     Ok((build_rows(&installed, &running, catalog.as_ref()), catalog_error))
 }
 
-/// Run a read-only Slurm client command. `WOOLLAMA_SLURM_DIR` names the folder that holds the
-/// tools (tests, or a host where they are not on `PATH`). A missing tool, a non-zero exit, a
-/// timeout or non-UTF-8 output is `None`: the caller shows "unknown", never a guess.
-async fn slurm(tool: &str, args: &[&str]) -> Option<String> {
-    let prog = match std::env::var_os("WOOLLAMA_SLURM_DIR") {
-        Some(d) => std::path::Path::new(&d).join(tool),
-        None => tool.into(),
-    };
-    let run = tokio::process::Command::new(prog).args(args).kill_on_drop(true).stdin(std::process::Stdio::null()).output();
-    let out = tokio::time::timeout(Duration::from_secs(3), run).await.ok()?.ok()?;
-    out.status.success().then(|| String::from_utf8(out.stdout).ok()).flatten()
+/// The license file is stale past this age. The host timer writes it about every 30 s.
+const LICENSE_MAX_AGE_SECS: u64 = 120;
+
+/// Read `slurm-licenses.json` from the config dir, written by a host timer:
+/// `{"written_at": <unix s>, "licenses": {"<name>": {"total": n, "used": n}}}`.
+/// The router's container has no Slurm tools, so it never runs any. A missing, unreadable or
+/// malformed file, or one older than `LICENSE_MAX_AGE_SECS`, is `None`.
+fn read_license_file(path: &std::path::Path, now: u64) -> Option<Value> {
+    let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let at = v.get("written_at")?.as_u64()?;
+    (now.saturating_sub(at) <= LICENSE_MAX_AGE_SECS).then(|| v.get("licenses").cloned()).flatten()
 }
 
-/// `Used` for one license in `scontrol show lic` output (`LicenseName=x` then `Used=n`).
-fn license_used(scontrol: &str, name: &str) -> Option<u64> {
-    let mut cur = "";
-    for t in scontrol.split_whitespace() {
-        if let Some(n) = t.strip_prefix("LicenseName=") {
-            cur = n;
-        } else if let (true, Some(u)) = (cur == name, t.strip_prefix("Used=")) {
-            return u.parse().ok();
-        }
-    }
-    None
-}
-
-/// The running job that holds `name`, as "id jobname", from `squeue -o "%i|%j|%W"` lines.
-fn license_holder(squeue: &str, name: &str) -> Option<String> {
-    squeue.lines().find_map(|l| {
-        let mut f = l.splitn(3, '|');
-        let (id, job, lic) = (f.next()?, f.next()?, f.next()?);
-        lic.split(',').any(|x| x.split(':').next() == Some(name)).then(|| format!("{} {}", id.trim(), job.trim()))
-    })
-}
-
-/// `{name, state: held|free|unknown, holder}`. Read-only: `scontrol show lic`, then `squeue`.
-async fn license(name: &str, scontrol: Option<&str>, squeue: Option<&str>) -> Value {
-    let used = scontrol.and_then(|o| license_used(o, name));
-    let (state, holder) = match used {
-        None => ("unknown", None),
-        Some(0) => ("free", None),
-        Some(_) => ("held", squeue.and_then(|o| license_holder(o, name))),
-    };
-    json!({"name": name, "state": state, "holder": holder})
+/// `{name, state: held|free|unknown}`. No job id and no job name: the page is readable by the
+/// whole LAN. `held` is `used >= total`; an unlisted license or a count that is not a number
+/// is `unknown`.
+fn license(name: &str, licenses: Option<&Value>) -> Value {
+    let state = licenses
+        .and_then(|l| l.get(name))
+        .and_then(|e| Some((e.get("total")?.as_u64()?, e.get("used")?.as_u64()?)))
+        .map_or("unknown", |(total, used)| if used >= total { "held" } else { "free" });
+    json!({"name": name, "state": state})
 }
 
 /// Today's date minus `back` days, as `YYYY-MM-DD` (UTC). Civil-from-days, no date crate.
@@ -328,18 +306,19 @@ pub(crate) async fn fit_api(State(state): State<Arc<AppState>>, Path(name): Path
 
 pub(crate) async fn devices_api(State(state): State<Arc<AppState>>) -> Response {
     let devs = physical_devices(&state);
-    // One read of Slurm for every card, and only when some device names a license.
-    let (scontrol, squeue) = if devs.iter().any(|(i, _)| i.license.is_some()) {
-        tokio::join!(slurm("scontrol", &["show", "lic"]), slurm("squeue", &["-h", "-t", "R", "-o", "%i|%j|%W"]))
+    // One read of the license file for every card, and only when some device names a license.
+    let licenses = if devs.iter().any(|(i, _)| i.license.is_some()) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        read_license_file(&engine::config_dir().join("slurm-licenses.json"), now)
     } else {
-        (None, None)
+        None
     };
-    let (scontrol, squeue) = (scontrol.as_deref(), squeue.as_deref());
+    let licenses = licenses.as_ref();
     let out = join_all(devs.iter().map(|(inf, served_as)| async move {
         let mut o = json!({"name": inf.name, "management_url": inf.management_url, "served_as": served_as, "note": inf.note,
             "disk": null, "week_tokens": null, "license": null});
         if let Some(l) = &inf.license {
-            o["license"] = license(l, scontrol, squeue).await;
+            o["license"] = license(l, licenses);
         }
         match collect(inf, false).await {
             Ok((rows, _)) => {

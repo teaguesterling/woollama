@@ -47,7 +47,7 @@ function card(d){
   else head.append($("span",{className:"bad"},"error: "+d.error));
   root.append(head);
   if(d.served_as&&d.served_as.length>1)root.append($("div",{className:"row"},"served as",...d.served_as.map(n=>$("span",{className:"tag"},n))));
-  if(d.license){const L=d.license,t=L.state==="held"?`license held by ${L.holder||"a job"}`:L.state==="free"?"license free":"license unknown";
+  if(d.license){const L=d.license,t=L.state==="held"?"license held":L.state==="free"?"license free":"license unknown";
     root.append($("div",{className:"row"},$("span",{className:"badge "+(L.state==="held"?"bad":L.state==="free"?"ok":"")},t),$("span",{className:"tag"},L.name)))}
   if(d.note)root.append($("div",{className:"note"},d.note));
   if(d.ok){const gb=b=>(b/1e9).toFixed(1)+" GB",bits=[];
