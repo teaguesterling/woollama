@@ -31,6 +31,30 @@ fn devices(state: &AppState) -> Vec<engine::Inferencer> {
         .collect()
 }
 
+/// One physical device, possibly served by several router entries (`dev`, `dev-embed`).
+/// The key is the management address: host and port, case and trailing slash ignored.
+/// The device is named by its shortest entry (ties: alphabetical); `served_as` lists them all.
+fn physical_devices(state: &AppState) -> Vec<(engine::Inferencer, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<engine::Inferencer>)> = Vec::new();
+    for inf in devices(state) {
+        let key = inf.management_url.as_deref().unwrap_or_default().trim().trim_end_matches('/').to_ascii_lowercase();
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, g)) => g.push(inf),
+            None => groups.push((key, vec![inf])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(_, mut g)| {
+            g.sort_by(|a, b| (a.name.len(), &a.name).cmp(&(b.name.len(), &b.name)));
+            let names = g.iter().map(|i| i.name.clone()).collect::<Vec<_>>();
+            let mut sorted = names.clone();
+            sorted.sort();
+            (g.remove(0), sorted)
+        })
+        .collect()
+}
+
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .redirect(woollama_engine::same_origin_redirects!())
@@ -173,9 +197,9 @@ async fn collect(inf: &engine::Inferencer, with_catalog: bool) -> Result<(Vec<Va
 }
 
 pub(crate) async fn devices_api(State(state): State<Arc<AppState>>) -> Response {
-    let devs = devices(&state);
-    let out = join_all(devs.iter().map(|inf| async move {
-        let mut o = json!({"name": inf.name, "management_url": inf.management_url});
+    let devs = physical_devices(&state);
+    let out = join_all(devs.iter().map(|(inf, served_as)| async move {
+        let mut o = json!({"name": inf.name, "management_url": inf.management_url, "served_as": served_as});
         match collect(inf, false).await {
             Ok((rows, _)) => {
                 let on = |k: &str| rows.iter().filter(|r| r[k] == true).count();

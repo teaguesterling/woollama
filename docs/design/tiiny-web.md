@@ -19,6 +19,15 @@ api_key_env = "MYDEVICE_KEY"      # NAME of an env var; the key is never in the 
 Why no runtime add-device form: the config is read at start. Writing it from a web page
 needs a config writer and a reload. That is v2 work, if wanted.
 
+## One card per physical device
+
+The router can list one device twice, for example a chat entry and an embedding entry with the
+same `management_url`. The page shows one card per device. Entries are grouped by management
+address (case and a trailing `/` ignored). The device is named by its shortest entry name
+(ties: alphabetical). `served_as` lists every entry name, and the card shows them as tags.
+Counts are the device's own, read once, never summed. The grouping reads the first entry's key.
+`/tiiny/api/devices/{name}/models` accepts every entry name, not only the device's name.
+
 ## Keys
 
 The key comes from `api_key_env`, through `Inferencer::auth_headers()`, the same call the
@@ -30,7 +39,7 @@ var's value. Errors name the env var, never its value.
 | Path | Returns |
 |---|---|
 | `/tiiny/` | The page (one HTML file, embedded in the binary; no CDN) |
-| `/tiiny/api/devices` | `{devices:[{name, management_url, ok, error?, npu_used?, loaded_count?, loading_count?, installed_count?, update_count?}]}`. One short call per device, in parallel |
+| `/tiiny/api/devices` | `{devices:[{name, management_url, served_as, ok, error?, npu_used?, loaded_count?, loading_count?, installed_count?, update_count?}]}`. One short call per device, in parallel |
 | `/tiiny/api/devices/{name}/models` | `{name, models:[...], error?}` |
 
 A model row: `id`, `name`, `type`, `npu_usage`, `version`, `source`, `installed`, `loaded`,

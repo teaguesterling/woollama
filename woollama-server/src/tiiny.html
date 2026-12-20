@@ -40,6 +40,7 @@ function card(d){
   if(d.ok)head.append($("span",{className:"ok"},"online"),`NPU ${Math.round(d.npu_used)}%`,`${d.installed_count} installed`,`${d.loaded_count} loaded`,...(d.loading_count?[`${d.loading_count} loading`]:[]),d.update_count==null?"updates unknown":`${d.update_count} updates`);
   else head.append($("span",{className:"bad"},"error: "+d.error));
   root.append(head);
+  if(d.served_as&&d.served_as.length>1)root.append($("div",{className:"row"},"served as",...d.served_as.map(n=>$("span",{className:"tag"},n))));
   if(!d.ok)return root;
   const body=$("div",{},"Loading models…");root.append(body);
   j(`/tiiny/api/devices/${encodeURIComponent(d.name)}/models`).then(r=>{
