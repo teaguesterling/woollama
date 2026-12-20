@@ -50,7 +50,11 @@ Each device also carries `note`, `disk`, `week_tokens` and `license`. All four a
 - `note`: the `note` key of the inferencer entry (any entry of the device). Display only.
 - `disk`: `{total_bytes, used_bytes, remaining_bytes}` from `GET /api/v1/sys/storage`.
 - `week_tokens`: `{requests, prompt, completion}`, summed over `GET /api/v1/statistics/week_usage` for the last 7 days (UTC).
-- `license`: only when the entry sets `license`. `{name, state: "held"|"free"|"unknown", holder}`. `state` comes from `scontrol show lic` (`Used=`); `holder` is `"<job id> <job name>"` from `squeue -h -t R -o "%i|%j|%W"`. A missing tool, a failed call, or a license Slurm does not list is `unknown`. The page never takes a license and never writes to Slurm.
+- `license`: only when the entry sets `license`. `{name, state: "held"|"free"|"unknown"}`. There is no job id or job name: the page is readable by the whole LAN. The router does not run Slurm tools (its container has none). It reads `slurm-licenses.json` in the config dir, which a host timer writes atomically: `{"written_at": <unix s>, "licenses": {"<name>": {"total": n, "used": n}}}`. `used >= total` is `held`, `used < total` is `free`. The file older than 120 s, a missing, unreadable or malformed file, or a license it does not list is `unknown`. The page never takes a license and never writes to Slurm. See `docs/configuration.md`.
+
+### Reverse proxy
+
+The fit check `/tiiny/api/devices/{name}/fit` is a route of its own, with a query. A reverse proxy in front of the router (Caddy) must have it in the matcher for `/tiiny/*`, or the page's fit button gets a 404 or the front page. The matcher change lives in the homelab repo, not here.
 
 A model row: `id`, `name`, `type`, `npu_usage`, `version`, `source`, `installed`, `loaded`,
 `loading`, `update_available`. `installed:false` rows come from the catalog.
