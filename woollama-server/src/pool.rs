@@ -1579,6 +1579,8 @@ mod tests {
             queue_timeout: 30.0,
             load_timeout: 120.0,
             virtual_models: Default::default(),
+            note: None,
+            license: None,
         });
         reg.add("cloud".to_string(), "http://cloud.example/v1".to_string(), None, serde_json::json!({}));
 
@@ -1614,6 +1616,8 @@ mod tests {
                 queue_timeout: 30.0,
                 load_timeout: 120.0,
                 virtual_models: Default::default(),
+                note: None,
+                license: None,
             }
         }
         let mut reg = engine::Registry::new();

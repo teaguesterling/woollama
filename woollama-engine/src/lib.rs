@@ -114,6 +114,11 @@ pub struct Inferencer {
     /// alias -> real model id; reserved key `default`. TOML key is `virtual`
     /// (`virtual` is a Rust keyword, hence the field rename).
     pub virtual_models: std::collections::BTreeMap<String, String>,
+    /// A short note the Tiiny web page shows on the device's card. Display only.
+    pub note: Option<String>,
+    /// The Slurm license that guards the device (for example `tiiny-dev`). The web page
+    /// reads its state, read-only, for a holder badge. Never inherited from a built-in.
+    pub license: Option<String>,
 }
 
 /// The built-in providers — same set/URLs/extra_body as `woollama.core.inferencers`.
@@ -135,6 +140,8 @@ pub fn get_inferencer(provider: &str) -> Option<Inferencer> {
         queue_timeout: 30.0,
         load_timeout: 120.0,
         virtual_models: std::collections::BTreeMap::new(),
+        note: None,
+        license: None,
     };
     match provider {
         "ollama" => {
@@ -158,6 +165,8 @@ pub fn get_inferencer(provider: &str) -> Option<Inferencer> {
                 queue_timeout: 30.0,
                 load_timeout: 120.0,
                 virtual_models: std::collections::BTreeMap::new(),
+                note: None,
+                license: None,
             })
         }
         "anthropic" => Some(Inferencer {
@@ -176,6 +185,8 @@ pub fn get_inferencer(provider: &str) -> Option<Inferencer> {
             queue_timeout: 30.0,
             load_timeout: 120.0,
             virtual_models: std::collections::BTreeMap::new(),
+            note: None,
+            license: None,
         }),
         "openai" => Some(cloud("openai", "https://api.openai.com/v1", "OPENAI_API_KEY")),
         "groq" => Some(cloud("groq", "https://api.groq.com/openai/v1", "GROQ_API_KEY")),
@@ -943,6 +954,9 @@ fn build_config_registry() -> Result<HashMap<String, Inferencer>, EngineError> {
             })
             .or_else(|| base.as_ref().map(|b| b.virtual_models.clone()))
             .unwrap_or_default();
+        // Display and lookup keys for a device: own value only, never inherited from a built-in.
+        let text = |k: &str| spec.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let (note, license) = (text("note"), text("license"));
         reg.insert(
             name.clone(),
             Inferencer {
@@ -961,6 +975,8 @@ fn build_config_registry() -> Result<HashMap<String, Inferencer>, EngineError> {
                 queue_timeout,
                 load_timeout,
                 virtual_models,
+                note,
+                license,
             },
         );
     }
@@ -1010,6 +1026,8 @@ impl Registry {
                 queue_timeout: 30.0,
                 load_timeout: 120.0,
                 virtual_models: std::collections::BTreeMap::new(),
+                note: None,
+                license: None,
             },
         );
     }

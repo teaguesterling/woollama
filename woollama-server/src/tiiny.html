@@ -20,6 +20,12 @@ th,td{text-align:left;padding:6px 8px;border-top:1px solid var(--bd);vertical-al
 th{color:var(--mut);font-weight:600;font-size:.85rem}
 td.id{word-break:break-word}
 .tag{font-size:.75rem;border:1px solid var(--bd);border-radius:4px;padding:0 5px;margin-left:4px}
+.note{margin:8px 0 0;padding:6px 8px;border-left:3px solid var(--ac);background:var(--bg);border-radius:4px}
+.badge{font-size:.8rem;border:1px solid var(--bd);border-radius:12px;padding:1px 8px}
+.fit{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:10px 0}
+.fit select,.fit button{min-height:40px;font:inherit;border:1px solid var(--bd);border-radius:8px;background:var(--card);color:var(--fg);padding:0 10px;max-width:100%}
+.fit output{flex-basis:100%}
+@media(max-width:560px){body{padding:8px}.card{padding:10px}.chips button{flex:1 1 auto}}
 pre{overflow-x:auto;background:var(--bg);padding:8px;border-radius:6px}
 </style></head><body>
 <h1>Tiiny devices</h1>
@@ -41,6 +47,13 @@ function card(d){
   else head.append($("span",{className:"bad"},"error: "+d.error));
   root.append(head);
   if(d.served_as&&d.served_as.length>1)root.append($("div",{className:"row"},"served as",...d.served_as.map(n=>$("span",{className:"tag"},n))));
+  if(d.license){const L=d.license,t=L.state==="held"?`license held by ${L.holder||"a job"}`:L.state==="free"?"license free":"license unknown";
+    root.append($("div",{className:"row"},$("span",{className:"badge "+(L.state==="held"?"bad":L.state==="free"?"ok":"")},t),$("span",{className:"tag"},L.name)))}
+  if(d.note)root.append($("div",{className:"note"},d.note));
+  if(d.ok){const gb=b=>(b/1e9).toFixed(1)+" GB",bits=[];
+    bits.push(d.disk?`disk ${gb(d.disk.remaining_bytes)} free of ${gb(d.disk.total_bytes)}`:"disk unknown");
+    bits.push(d.week_tokens?`7 days: ${d.week_tokens.requests} requests, ${(d.week_tokens.prompt+d.week_tokens.completion).toLocaleString()} tokens`:"usage unknown");
+    root.append($("div",{className:"row"},...bits))}
   if(!d.ok)return root;
   const body=$("div",{},"Loading models…");root.append(body);
   j(`/tiiny/api/devices/${encodeURIComponent(d.name)}/models`).then(r=>{
@@ -60,7 +73,13 @@ function card(d){
       if(!rows.length)tb.append($("tr",{},$("td",{colSpan:4},"none")));
       t.append(tb);wrap.replaceChildren(t)};
     for(const[k,l,f]of FILTERS){const b=$("button",{className:"chip",type:"button"},`${l} ${k==="updates"&&r.models.some(m=>m.installed&&m.update_available==null)?"?":r.models.filter(f).length}`);b.dataset.k=k;b.onclick=()=>{cur=k;draw()};chips.append(b)}
-    body.replaceChildren(note,chips,wrap);draw();
+    const sel=$("select",{"aria-label":"Model to check"},...r.models.map(m=>$("option",{value:m.id},m.name||m.id))),out=$("output",{},"");
+    const go=$("button",{type:"button"},"Will it fit?");
+    go.onclick=()=>{if(!sel.value)return;out.textContent="checking…";
+      j(`/tiiny/api/devices/${encodeURIComponent(d.name)}/fit?model=${sel.value.split("/").map(encodeURIComponent).join("/")}`).then(f=>{
+        out.textContent=f.error?`cannot tell: ${f.error}`:f.unload_required===false?"Fits now. Nothing is evicted.":`A load evicts ${f.evicts||"a model"} (needs ${f.npu_required}%, free ${f.npu_available}%).`;
+      }).catch(e=>{out.textContent="fit check failed: "+e.message})};
+    body.replaceChildren(note,$("div",{className:"fit"},sel,go,out),chips,wrap);draw();
   }).catch(e=>body.replaceChildren($("span",{className:"bad"},"models: "+e.message)));
   return root;
 }

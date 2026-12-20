@@ -41,6 +41,16 @@ var's value. Errors name the env var, never its value.
 | `/tiiny/` | The page (one HTML file, embedded in the binary; no CDN) |
 | `/tiiny/api/devices` | `{devices:[{name, management_url, served_as, ok, error?, npu_used?, loaded_count?, loading_count?, installed_count?, update_count?}]}`. One short call per device, in parallel |
 | `/tiiny/api/devices/{name}/models` | `{name, models:[...], error?}` |
+| `/tiiny/api/devices/{name}/fit?model=ID` | Fit check, a read of the device's `unload_candidate`: `{name, model, unload_required, npu_required, npu_available, evicts, error?}`. `evicts` is set only when `unload_required` is true. A device that cannot answer gives `error` and `null` fields, never a guessed fit. `model` must be a model id (letters, digits, `._-/`) |
+
+### Mobile v1 fields on `/tiiny/api/devices`
+
+Each device also carries `note`, `disk`, `week_tokens` and `license`. All four are `null` when unknown.
+
+- `note`: the `note` key of the inferencer entry (any entry of the device). Display only.
+- `disk`: `{total_bytes, used_bytes, remaining_bytes}` from `GET /api/v1/sys/storage`.
+- `week_tokens`: `{requests, prompt, completion}`, summed over `GET /api/v1/statistics/week_usage` for the last 7 days (UTC).
+- `license`: only when the entry sets `license`. `{name, state: "held"|"free"|"unknown", holder}`. `state` comes from `scontrol show lic` (`Used=`); `holder` is `"<job id> <job name>"` from `squeue -h -t R -o "%i|%j|%W"`. A missing tool, a failed call, or a license Slurm does not list is `unknown`. The page never takes a license and never writes to Slurm.
 
 A model row: `id`, `name`, `type`, `npu_usage`, `version`, `source`, `installed`, `loaded`,
 `loading`, `update_available`. `installed:false` rows come from the catalog.
