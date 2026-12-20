@@ -5,11 +5,11 @@
 //! `sys/storage` -> `data.{total,used,remaining}_bytes`; `statistics/week_usage` ->
 //! `{date: {model: {request_count, prompt_tokens, completion_tokens}}}`; `unload_candidate` ->
 //! `unload_required`, `npu_required`, `npu_available`, `model_id`.
-//! The Slurm tools are fake scripts found through `WOOLLAMA_SLURM_DIR`.
+//! The license state is a `slurm-licenses.json` file in the config dir (see tiiny_license_file.rs).
 //!
 //! What the tests protect: absence is not zero (an endpoint the device lacks gives `null`, never
-//! `0`); the license badge names the holder; nothing but GET reaches the device; no key leaks.
-//! Own file: `WOOLLAMA_CONFIG_DIR`, `WOOLLAMA_SLURM_DIR` and the key env var are process-global.
+//! `0`); the license badge never names a job; nothing but GET reaches the device; no key leaks.
+//! Own file: `WOOLLAMA_CONFIG_DIR` and the key env var are process-global.
 
 use std::sync::{Arc, Mutex};
 
@@ -51,13 +51,6 @@ async fn spawn(router: Router) -> String {
     url
 }
 
-fn script(dir: &std::path::Path, name: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let p = dir.join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 #[tokio::test]
 async fn card_fields_fit_and_license() {
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -76,13 +69,14 @@ async fn card_fields_fit_and_license() {
         ),
     )
     .unwrap();
-    let slurm = tempfile::tempdir().unwrap();
-    // `scontrol show lic`: pyg is held, puff is free, ghost is not listed at all.
-    script(slurm.path(), "scontrol", "printf 'LicenseName=tiiny-pyg\\n    Total=1 Used=1 Free=0 Reserved=0 Remote=no\\nLicenseName=tiiny-puff\\n    Total=1 Used=0 Free=1 Reserved=0 Remote=no\\n'");
-    // `squeue`: the running job that holds the pyg license.
-    script(slurm.path(), "squeue", "echo '4242|bench-run|tiiny-pyg:1'; echo '4243|other|gpu2080ti:1'");
+    // The host timer's file: pyg is held, puff is free, ghost is not listed at all.
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    std::fs::write(
+        cfg.path().join("slurm-licenses.json"),
+        json!({"written_at": at, "licenses": {"tiiny-pyg": {"total": 1, "used": 1}, "tiiny-puff": {"total": 1, "used": 0}}}).to_string(),
+    )
+    .unwrap();
     std::env::set_var("WOOLLAMA_CONFIG_DIR", cfg.path());
-    std::env::set_var("WOOLLAMA_SLURM_DIR", slurm.path());
     std::env::set_var("TIINY_MOBILE_KEY", KEY);
     let state = Arc::new(woollama_server::build_state().await);
     let base = spawn(woollama_server::router(state)).await;
@@ -103,15 +97,15 @@ async fn card_fields_fit_and_license() {
     assert_eq!(pyg["note"], "NPU is faulty", "{body}");
     assert_eq!(pyg["disk"], json!({"total_bytes": 100, "used_bytes": 40, "remaining_bytes": 60}), "{body}");
     assert_eq!(pyg["week_tokens"], json!({"requests": 7, "prompt": 117, "completion": 55}), "{body}");
-    assert_eq!(pyg["license"], json!({"name": "tiiny-pyg", "state": "held", "holder": "4242 bench-run"}), "{body}");
+    assert_eq!(pyg["license"], json!({"name": "tiiny-pyg", "state": "held"}), "{body}");
 
     let puff = dev("puff");
     assert_eq!(puff["note"], Value::Null, "{body}");
     assert_eq!(puff["disk"], Value::Null, "a device with no storage endpoint has unknown disk, not zero: {body}");
     assert_eq!(puff["week_tokens"], Value::Null, "unknown usage is null, not zero: {body}");
-    assert_eq!(puff["license"], json!({"name": "tiiny-puff", "state": "free", "holder": null}), "{body}");
+    assert_eq!(puff["license"], json!({"name": "tiiny-puff", "state": "free"}), "{body}");
 
-    assert_eq!(dev("ghost")["license"], json!({"name": "tiiny-ghost", "state": "unknown", "holder": null}), "a license Slurm does not list is unknown: {body}");
+    assert_eq!(dev("ghost")["license"], json!({"name": "tiiny-ghost", "state": "unknown"}), "a license the file does not list is unknown: {body}");
     assert_eq!(dev("nolic")["license"], Value::Null, "no license configured, no badge: {body}");
 
     // Fit check: a read of the device's own answer.
@@ -125,6 +119,13 @@ async fn card_fields_fit_and_license() {
     assert!(!body.contains(KEY));
     assert_eq!(get("/tiiny/api/devices/nope/fit?model=x").await.0, 404);
     assert_eq!(get("/tiiny/api/devices/pyg/fit").await.0, 400, "model is required");
+    // Rejected ids: an empty id, `..` anywhere, and characters outside `[A-Za-z0-9._-/]`.
+    let before = seen.lock().unwrap().len();
+    for bad in ["", "..", "a/../b", "a%20b", "a;b", "a%3Fb", "a%23b", "a%5Cb"] {
+        let (st, body) = get(&format!("/tiiny/api/devices/pyg/fit?model={bad}")).await;
+        assert_eq!(st, 400, "model={bad:?} must be rejected: {body}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), before, "a rejected id never reaches the device");
     let (st, body) = get("/tiiny/api/devices/puff/fit?model=Qwen/Qwen3-8B").await;
     assert_eq!(st, 200, "{body}");
     let f: Value = serde_json::from_str(&body).unwrap();
