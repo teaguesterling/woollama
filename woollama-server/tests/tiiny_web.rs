@@ -88,6 +88,8 @@ async fn devices_and_models_read_only_and_keyless_on_the_wire() {
     let up = spawn(Router::new().fallback(any(device)).with_state(Dev(seen.clone(), true))).await;
     // A unit whose rows carry no update field: its update count must be unknown, never 0.
     let old = spawn(Router::new().fallback(any(device)).with_state(Dev(seen.clone(), false))).await;
+    // `nokey` needs its own unit: entries that share a management address are one device.
+    let nokey = spawn(Router::new().fallback(any(device)).with_state(Dev(seen.clone(), true))).await;
     // A port nothing listens on: an offline unit.
     let dead = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -103,7 +105,7 @@ async fn devices_and_models_read_only_and_keyless_on_the_wire() {
             "[inferencers.puff]\nbase_url=\"{up}\"\nmanagement_url=\"{up}\"\napi_key_env=\"TIINY_WEB_TEST_KEY\"\n\
              [inferencers.pyg]\nbase_url=\"{dead}\"\nmanagement_url=\"{dead}\"\napi_key_env=\"TIINY_WEB_TEST_KEY\"\n\
              [inferencers.old]\nbase_url=\"{old}\"\nmanagement_url=\"{old}\"\napi_key_env=\"TIINY_WEB_TEST_KEY\"\n\
-             [inferencers.nokey]\nbase_url=\"{up}\"\nmanagement_url=\"{up}\"\napi_key_env=\"TIINY_WEB_TEST_UNSET\"\n"
+             [inferencers.nokey]\nbase_url=\"{nokey}\"\nmanagement_url=\"{nokey}\"\napi_key_env=\"TIINY_WEB_TEST_UNSET\"\n"
         ),
     )
     .unwrap();
