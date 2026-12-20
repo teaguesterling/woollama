@@ -194,10 +194,12 @@ async fn devices_and_models_read_only_and_keyless_on_the_wire() {
     for p in ["/tiiny/api/devices", "/tiiny/api/devices/puff/models", "/tiiny/api/devices/nokey/models"] {
         assert!(!get(p).await.1.contains(KEY), "{p} leaked the key");
     }
-    // Read-only: every call the device saw was a GET of one of three paths.
+    // Read-only: every call the device saw was a GET of a known read path (v1 mobile adds disk
+    // and weekly usage; the fit check has its own test in tiiny_mobile.rs).
     let calls = seen.0.lock().unwrap().clone();
     assert!(!calls.is_empty());
+    const READ: [&str; 3] = ["GET /api/v1/models/", "GET /api/v1/sys/storage", "GET /api/v1/statistics/week_usage"];
     for c in &calls {
-        assert!(c.starts_with("GET /api/v1/models/"), "unexpected device call: {c}");
+        assert!(READ.iter().any(|p| c.starts_with(p)), "unexpected device call: {c}");
     }
 }

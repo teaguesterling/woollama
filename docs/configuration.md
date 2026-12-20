@@ -510,6 +510,8 @@ coder = "code-model-14b"     # device/coder -> code-model-14b
 | `queue_timeout` | — | Seconds a request waits for its turn before woollama gives up and returns `503` + `Retry-After` (default `30`). Bounds the waits around a load: a place in a model's queue, and — since v0.15 — a **model swap** on a full device. The load itself is bounded by `load_timeout`. |
 | `load_timeout` | — | Seconds woollama waits for a model to report running after it asks the backend to start it (default `120`). Past that, the request fails with `502`. Raise it for large models on a slow device. A value that is not a number of seconds above `0` and at most `86400` stops the config from loading. Routes sharing a `management_url` use the **largest** value among them, and a route that omits the key counts as `120`. The Ollama management protocol ignores it. |
 | `virtual` | — | Table of alias → real model id. The reserved key `default` resolves `<provider>/default` against the backend's **current residency, read from the backend itself** at request time, falling back to this table entry if nothing is loaded. Other keys are ordinary aliases (`<provider>/<alias>` → the real id). |
+| `note` | — | A short text the Tiiny web page (`/tiiny/`) shows on the device's card, for example a known fault. Display only. Not inherited from a built-in. |
+| `license` | — | The Slurm license that guards the device (for example `tiiny-dev`). The Tiiny web page (`/tiiny/`) shows `held`, `free` or `unknown` for it, read from `slurm-licenses.json` in the config dir (see [Slurm license file](#slurm-licenses-json)). It never shows a job id or name, and never runs a Slurm tool. A stale, missing or malformed file, or a license the file does not list, is `unknown`; the page never guesses. Not inherited from a built-in. |
 
 #### Model capabilities — what `default` is allowed to pick
 
@@ -834,3 +836,15 @@ kind = "ollama"
 
 See also: [Pattern templating](patterns.md) · [Extending woollama](extending.md) ·
 [Environment variables](environment.md) · [Security model](security.md).
+
+### `slurm-licenses.json`
+
+Read by the Tiiny web page for the `license` badge. A timer on the Slurm host writes it into the config dir (the folder the router already reads; for a container, the mounted folder). The router has no Slurm tools of its own. The writer replaces the file atomically (temp file, then rename), mode 0644:
+
+```json
+{"written_at": 1766250000, "licenses": {"tiiny-dev": {"total": 1, "used": 1}}}
+```
+
+- `written_at`: Unix seconds. The file is stale when it is older than 120 s.
+- `licenses`: one entry per license from `scontrol show lic`. No job ids or names: the page is readable by the whole LAN.
+- Badge: `used >= total` is `held`; `used < total` is `free`. A stale, missing, unreadable or malformed file, or a license that is not listed, is `unknown`.

@@ -426,7 +426,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tiiny", get(|| async { axum::response::Redirect::permanent("/tiiny/") }))
         .route("/tiiny/", get(tiiny::page))
         .route("/tiiny/api/devices", get(tiiny::devices_api))
-        .route("/tiiny/api/devices/{name}/models", get(tiiny::models_api));
+        .route("/tiiny/api/devices/{name}/models", get(tiiny::models_api))
+        .route("/tiiny/api/devices/{name}/fit", get(tiiny::fit_api));
     // Mount a transparent reverse-proxy at `/{id}/*` for each backend that offers one — the id
     // comes from `backend.id()`, so no backend name is hardcoded here. Reserved prefixes are
     // skipped so a backend can't shadow woollama's own surface.
@@ -2896,6 +2897,8 @@ mod default_candidate_tests {
             queue_timeout: 30.0,
             load_timeout: 120.0,
             virtual_models,
+            note: None,
+            license: None,
         }
     }
 

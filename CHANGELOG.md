@@ -13,6 +13,11 @@
 
 ### Features
 
+- **Tiiny page, mobile v1 (read-only).** `/tiiny/api/devices` now carries `note`, `disk`,
+  `week_tokens` and `license` (held, free or unknown, read from `slurm-licenses.json`; no job id or name) for each device, and
+  `GET /tiiny/api/devices/{name}/fit?model=ID` answers whether a load would evict a model. New
+  inferencer keys `note` and `license`. The page shows them in a one-column layout for phones.
+
 - **Native `POST /v1/messages` Anthropic Messages pass-through.** Clients speaking the Anthropic
   Messages API can now call `POST /v1/messages` with `model = "<provider>/<model>"` and reach
   devices that serve Anthropic natively without OpenAI translation. Declare
