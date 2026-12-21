@@ -69,3 +69,9 @@ A device that is offline gives `ok:false` and an `error` for that device only.
 Shapes come from the references, not guesses: `/models/` rows from homelab `tiiny/tests/fixtures/models.json`
 (integer `version`, `need_update`), `/running` from tinyOSWeb `types.go:RunningInstance`. The catalog row
 shape has no recorded sample; it is read with the installed-row fields. Unknown shapes show as missing columns.
+
+## Layout
+
+The page follows the layout and colours of the TiinyOS desktop app (1.0.2 renderer). It has a sidebar
+on a wide screen and a bottom tab bar under 720 px. The views are `#dash`, `#models`, `#store` and `#add`.
+It shows only what the API above returns, so there is no Chat, Vault or Agent Store.
