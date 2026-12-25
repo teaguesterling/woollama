@@ -40,6 +40,7 @@ mod config;
 mod conversations;
 mod device_addr;
 mod fabric;
+mod installed;
 mod managed_agents;
 mod mcp_registry;
 mod mcp_surface;
@@ -190,6 +191,8 @@ pub struct AppState {
     pub inferencers: engine::Registry,
     /// The inferencers somebody wrote in `inferencers.toml`, sorted: each has an address, `/<name>/v1`.
     pub blocks: Vec<String>,
+    /// What each device has installed.
+    pub installed: installed::InstalledCache,
     /// One `(DeviceModelManager, Gate)` pair per management-capable inferencer
     /// (declares a `management_url`), built from `inferencers` at startup. Consulted
     /// by the chat passthrough to take the pooled (load-on-demand + queued) path.
@@ -324,6 +327,7 @@ pub async fn build_state() -> AppState {
         registry,
         inferencers,
         blocks,
+        installed: installed::InstalledCache::from_env(),
         pools,
         mcp_specs: specs,
         capabilities,
@@ -498,6 +502,10 @@ fn err_response(status: StatusCode, message: impl Into<String>, kind: &str) -> R
 /// to do next.
 pub(crate) fn coded(status: StatusCode, code: &str, message: impl Into<String>, kind: &str) -> Response {
     (status, Json(json!({"error": {"message": message.into(), "type": kind, "code": code}}))).into_response()
+}
+
+fn unreachable_response(name: &str) -> Response {
+    coded(StatusCode::BAD_GATEWAY, "device_unreachable", format!("{name} did not answer."), "server_error")
 }
 
 /// 503 + `Retry-After: <secs>` for a `pool::PoolError::Backpressure` — the one error
@@ -1402,6 +1410,12 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
                 ids.extend(found);
             }
         }
+        // No list in the config: the device itself says what it has.
+        if inf.models.is_empty() {
+            if let Some(list) = state.installed.get(&inf).await {
+                ids.extend(list.models.into_iter().map(|m| m.id));
+            }
+        }
         let caps = state.capabilities.get(&inf.name).cloned().unwrap_or_default();
         // What is RESIDENT right now, for a management-capable inferencer. `/v1/models` is
         // otherwise a catalogue rather than a readiness signal: it lists a model the backend is
@@ -1413,15 +1427,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         // uses — so listing models does not add a device round trip per request. An inferencer
         // with no pool contributes nothing here and its entries carry no `loaded` field at all,
         // because "unknown" must not be reported as "no".
-        let residency: Option<std::collections::HashSet<String>> = match state.pools.get(&inf.name) {
-            Some((manager, _)) => {
-                let r = manager.residency().await;
-                // A failed read means we could not see, NOT that nothing is loaded — saying "no"
-                // there would be the same conflation `Residency::current` exists to prevent.
-                r.current.then(|| r.models.into_iter().collect())
-            }
-            None => None,
-        };
+        let residency = loaded_now(&state, &inf.name).await;
         for id in ids {
             if seen.insert(id.clone()) {
                 let mut entry =
@@ -1491,6 +1497,57 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         }
     }
     Json(json!({"object": "list", "data": data}))
+}
+
+/// What is loaded right now. `None`: no pool, or the device did not answer. A failed read means we
+/// could not see, NOT that nothing is loaded — saying "no" there would be the same conflation
+/// `Residency::current` exists to prevent.
+async fn loaded_now(state: &AppState, name: &str) -> Option<std::collections::HashSet<String>> {
+    let (manager, _) = state.pools.get(name)?;
+    let r = manager.residency().await;
+    r.current.then(|| r.models.into_iter().collect())
+}
+
+/// `GET /<name>/v1/models`: what this one place can serve, under the ids it uses itself. A device is
+/// asked what it has installed; for any other inferencer it is what `/v1/models` shows for it.
+async fn block_models(state: &AppState, inf: &engine::Inferencer) -> Response {
+    let name = &inf.name;
+    let (models, current) = if tiiny::is_device(inf) {
+        match state.installed.get(inf).await {
+            Some(list) => (list.models, list.current),
+            None => return unreachable_response(name),
+        }
+    } else {
+        let mut ids = inf.models.clone();
+        if inf.discover {
+            match discover_models(inf).await {
+                Ok(found) => ids.extend(found),
+                Err(()) if ids.is_empty() => return unreachable_response(name),
+                Err(()) => {}
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        (ids.into_iter().map(|id| installed::Model { id, kind: None }).collect(), true)
+    };
+    let loaded = loaded_now(state, name).await;
+    let base = |id: &str| json!({"id": id, "object": "model", "owned_by": name});
+    let mut data: Vec<Value> = inf.virtual_models.keys().map(|k| base(k)).collect();
+    for m in models.iter().filter(|m| !inf.virtual_models.contains_key(&m.id)) {
+        let mut e = base(&m.id);
+        if let Some(k) = &m.kind {
+            e["kind"] = json!(k);
+        }
+        if let Some(l) = &loaded {
+            e["loaded"] = json!(l.contains(&m.id));
+        }
+        data.push(e);
+    }
+    let mut resp = Json(json!({"object": "list", "data": data})).into_response();
+    if !current {
+        resp.headers_mut().insert("x-woollama-stale", axum::http::HeaderValue::from_static("1"));
+    }
+    resp
 }
 
 /// Live-query a provider's own `/v1/models`, filtered by its `model_patterns` (empty =

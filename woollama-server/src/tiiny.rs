@@ -15,19 +15,42 @@ use axum::Json;
 use futures::future::join_all;
 use serde_json::{json, Value};
 
+use crate::installed::Model;
 use crate::AppState;
 use woollama_engine as engine;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE: &str = include_str!("tiiny.html");
 
-/// Inferencers that are Tiiny-style devices: a `management_url` and the built-in protocol.
+/// A Tiiny-style device: a `management_url` and the built-in protocol.
+pub(crate) fn is_device(i: &engine::Inferencer) -> bool {
+    i.management_url.is_some() && matches!(i.management_protocol.as_deref(), None | Some("device"))
+}
+
+/// The installed models, sorted by id. One read of the device.
+pub(crate) async fn installed(inf: &engine::Inferencer) -> Result<Vec<Model>, String> {
+    let base = inf.management_url.as_deref().unwrap_or_default();
+    let h = inf.auth_headers().map_err(|e| e.message)?;
+    let v = get_json(&client()?, base, "/api/v1/models/", &h).await?;
+    if !v.is_array() && !v["data"].is_array() {
+        return Err("device sent no list".into());
+    }
+    let mut out: Vec<Model> = items(&v)
+        .into_iter()
+        .filter_map(|m| Some(Model { id: model_id(m)?.to_string(), kind: s(m, &["type"]).map(str::to_string) }))
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.dedup_by(|a, b| a.id == b.id);
+    Ok(out)
+}
+
+/// Inferencers that are Tiiny-style devices.
 fn devices(state: &AppState) -> Vec<engine::Inferencer> {
     state
         .inferencers
         .list()
         .into_iter()
-        .filter(|i| i.management_url.is_some() && matches!(i.management_protocol.as_deref(), None | Some("device")))
+        .filter(is_device)
         .collect()
 }
 
