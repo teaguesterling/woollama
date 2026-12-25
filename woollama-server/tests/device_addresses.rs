@@ -354,6 +354,35 @@ async fn an_unknown_address_says_which_ones_exist() {
 }
 
 #[tokio::test]
+async fn a_slash_at_the_end_changes_nothing() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    let base = two_blocks(&dev).await;
+    assert_eq!(fetch(&base, "/device-a/v1/models/").await.status, 200);
+    assert_eq!(send(&base, "/device-a/v1/chat/completions/", ask("vendor/chat-1")).await.status, 200);
+    let r = send(&base, "/device-a/v1/messages/", ask("vendor/none")).await;
+    assert_eq!(r.body["type"], "error", "messages keeps its form: {}", r.body);
+    // A base URL with nothing behind it still says what is wrong.
+    for (path, code) in [("/device-a/v1", "unknown_path"), ("/device-a/v1/", "unknown_path"), ("/device-z/v1", "unknown_device")] {
+        let r = fetch(&base, path).await;
+        assert_eq!((r.status, r.code()), (404, code), "{path}: {}", r.body);
+    }
+}
+
+#[tokio::test]
+async fn a_real_id_that_starts_with_the_address_keeps_its_name() {
+    // OpenRouter has a model `openrouter/auto`.
+    let dev = device(&[CHAT, ("device-a/auto", "Text Generation"), ("plain/auto", "")], &[]).await;
+    let base = two_blocks(&dev).await;
+    for name in ["device-a", "plain"] {
+        let path = format!("/{name}/v1/chat/completions");
+        for (asked, sent) in [(format!("{name}/auto"), format!("{name}/auto")), (format!("{name}/vendor/chat-1"), "vendor/chat-1".into())] {
+            let r = send(&base, &path, ask(&asked)).await;
+            assert_eq!((r.status, dev.last_model()), (200, sent), "{asked}: {}", r.body);
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_request_with_no_usable_model_is_a_400_and_reaches_no_device() {
     let dev = device(&[CHAT], &["vendor/chat-1"]).await;
     let base = two_blocks(&dev).await;
@@ -540,17 +569,47 @@ async fn a_model_installed_a_moment_ago_works() {
     let dev = device(&[CHAT], &["vendor/chat-1"]).await;
     let base = two_blocks(&dev).await;
     fetch(&base, "/device-a/v1/models").await;
+    // The list is a moment old, and already wrong. Only a list that was read after the request
+    // came in may say no.
     dev.with(|i| i.installed.push(("vendor/new-1".into(), Some("Text Generation".into()))));
-    // The list is a moment old: too old to say no with, once it is past 5 s.
-    tokio::time::sleep(Duration::from_millis(5200)).await;
     let r = send(&base, "/device-a/v1/chat/completions", ask("vendor/new-1")).await;
     assert_eq!((r.status, dev.last_model().as_str()), (200, "vendor/new-1"), "{}", r.body);
     // A client that repeats a wrong name does not make the device read its list each time.
-    let before = dev.with(|i| i.list_reads);
-    for _ in 0..10 {
+    let (before, started) = (dev.with(|i| i.list_reads), Instant::now());
+    let wrong = (0..10).map(|_| send(&base, "/device-a/v1/chat/completions", ask("vendor/none")));
+    assert!(futures::future::join_all(wrong).await.iter().all(|r| r.status == 404));
+    for _ in 0..3 {
         assert_eq!(send(&base, "/device-a/v1/chat/completions", ask("vendor/none")).await.status, 404);
     }
-    assert!(dev.with(|i| i.list_reads) <= before + 1);
+    let reads = dev.with(|i| i.list_reads) - before;
+    assert!(u64::from(reads) <= started.elapsed().as_secs() + 2, "{reads} reads in {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_slow_list_does_not_delay_a_model_that_is_known() {
+    let dev = device(&[CHAT, EMBED], &["vendor/chat-1"]).await;
+    dev.with(|i| i.hold = Duration::ZERO);
+    // Every list is old at once.
+    let base = router_env(&block("device-a", &dev, DEFAULT), &[("WOOLLAMA_INSTALLED_TTL_MS", "0")]).await;
+    fetch(&base, "/device-a/v1/models").await;
+    dev.with(|i| i.list_mute = true);
+    for model in ["vendor/chat-1", "default", "vendor/chat-1"] {
+        let started = Instant::now();
+        let r = send(&base, "/device-a/v1/chat/completions", ask(model)).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(started.elapsed() < Duration::from_secs(1), "{model} took {:?}", started.elapsed());
+    }
+}
+
+#[tokio::test]
+async fn an_old_list_is_read_again_behind_the_request() {
+    let dev = device(&[CHAT, EMBED], &["vendor/chat-1"]).await;
+    let base = router_env(&block("device-a", &dev, DEFAULT), &[("WOOLLAMA_INSTALLED_TTL_MS", "0")]).await;
+    fetch(&base, "/device-a/v1/models").await;
+    let before = dev.with(|i| i.list_reads);
+    assert_eq!(send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-1")).await.status, 200);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(dev.with(|i| i.list_reads) > before, "a model that somebody deletes must be noticed");
 }
 
 #[tokio::test]
@@ -721,6 +780,48 @@ async fn a_device_that_fails_is_told_from_one_that_does_not_answer() {
             assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
         }
     }
+}
+
+#[tokio::test]
+async fn a_cloud_provider_that_cannot_be_reached_says_why() {
+    // For a device the short text is enough. Here it may be DNS, TLS or a proxy.
+    let base = router_with("[inferencers.cloud]\nbase_url = \"http://127.0.0.1:1/v1\"\n").await;
+    for stream in [false, true] {
+        let mut body = ask("m");
+        body["stream"] = json!(stream);
+        let r = send(&base, "/cloud/v1/chat/completions", body).await;
+        assert_eq!((r.status, r.code()), (502, "device_unreachable"), "{}", r.body);
+        assert!(r.message().starts_with("cloud did not answer: "), "{}", r.message());
+        assert!(r.message().to_lowercase().contains("refused"), "{}", r.message());
+    }
+}
+
+/// An address where a connection is never accepted and never refused, as with a device that is
+/// switched off: the listener's queue is full, so the kernel drops each new attempt.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_connection_that_never_opens_is_no_answer_and_unloads_nothing() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let full = socket.listen(1).unwrap();
+    let addr = full.local_addr().unwrap();
+    let mut queue = Vec::new();
+    while let Ok(Ok(c)) = tokio::time::timeout(Duration::from_millis(300), tokio::net::TcpStream::connect(addr)).await {
+        queue.push(c);
+        assert!(queue.len() < 50, "the queue never fills on this system");
+    }
+    let up = device(&[CHAT], &["vendor/chat-1"]).await;
+    let base = router_with(&format!(
+        "[inferencers.device-a]\nbase_url = \"http://{addr}/v1\"\nmanagement_url = \"{}\"\n",
+        up.url
+    ))
+    .await;
+    let mut body = ask("vendor/chat-1");
+    body["stream"] = json!(true);
+    let r = send(&base, "/device-a/v1/chat/completions", body).await;
+    assert_eq!((r.status, r.code()), (502, "device_unreachable"), "{}", r.body);
+    assert_eq!(r.message(), "device-a did not answer.");
+    assert!(up.with(|i| i.started.is_empty()), "a slow network is no reason to load the model again");
 }
 
 #[tokio::test]
