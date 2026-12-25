@@ -44,6 +44,20 @@ pub(crate) async fn installed(inf: &engine::Inferencer) -> Result<Vec<Model>, St
     Ok(out)
 }
 
+/// (loaded, loading) model ids, each sorted. One read of the device.
+pub(crate) async fn running(inf: &engine::Inferencer) -> Result<(Vec<String>, Vec<String>), String> {
+    let base = inf.management_url.as_deref().unwrap_or_default();
+    let h = inf.auth_headers().map_err(|e| e.message)?;
+    let v = get_json(&client()?, base, "/api/v1/models/running", &h).await?;
+    let mut loading: Vec<String> =
+        instances(&v).into_iter().filter(|(_, x)| x.1.as_deref() == Some("loading")).map(|(id, _)| id).collect();
+    let ids = v["running"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let mut loaded: Vec<String> = ids.filter(|id| !loading.iter().any(|l| l == id)).map(str::to_string).collect();
+    loading.sort();
+    loaded.sort();
+    Ok((loaded, loading))
+}
+
 /// Inferencers that are Tiiny-style devices.
 fn devices(state: &AppState) -> Vec<engine::Inferencer> {
     state

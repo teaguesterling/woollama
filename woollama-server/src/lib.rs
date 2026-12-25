@@ -523,18 +523,36 @@ fn unreachable_response(name: &str) -> Response {
     coded(StatusCode::BAD_GATEWAY, "device_unreachable", format!("{name} did not answer."), "server_error")
 }
 
-/// 503 + `Retry-After: <secs>` for a `pool::PoolError::Backpressure` — the one error
-/// shape `err_response`/`engine_err_response` can't produce (they have no way to set
-/// a header). Mirrors Python's `resp.headers["Retry-After"] = str(int(e.retry_after))`.
-fn backpressure_response(retry_after_secs: f64) -> Response {
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("retry-after", (retry_after_secs as u64).to_string())
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({"error": {"message": "model busy; retry shortly", "type": "server_error"}}).to_string(),
-        ))
-        .unwrap_or_else(|_| err_response(StatusCode::SERVICE_UNAVAILABLE, "model busy; retry shortly", "server_error"))
+/// The one answer for each way a device can fail to take a request.
+///
+/// 503 means "come back": it carries `Retry-After`, and the message counts what is ahead of the
+/// caller. 502 means that coming back will not help until somebody looks at the device.
+fn pool_err(name: &str, manager: &pool::DeviceModelManager, e: pool::PoolError) -> Response {
+    let later = |code, message: String, secs: u64| {
+        let mut r = coded(StatusCode::SERVICE_UNAVAILABLE, code, format!("{message} Try again in {secs} s."), "server_error");
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
+        r
+    };
+    let busy = |secs: f64| {
+        let (run, wait) = manager.counts();
+        let runs = if run == 1 { "1 request runs".to_string() } else { format!("{run} requests run") };
+        let waits = if wait == 1 { "1 waits".to_string() } else { format!("{wait} wait") };
+        later("device_busy", format!("{name} is busy: {runs}, {waits}."), secs as u64)
+    };
+    match e {
+        pool::PoolError::Backpressure(secs) => busy(secs),
+        // `Gate::enter` turns this into `Backpressure` once the queue timeout is spent, so it should
+        // not get here. If that is ever missed, "busy" is still the truth: capacity is full.
+        pool::PoolError::SwapBlocked => busy(manager.retry_after()),
+        pool::PoolError::LoadTimeout { model, secs } => {
+            later("model_loading", format!("\"{model}\" is still loading on {name} after {secs} s."), 30)
+        }
+        pool::PoolError::Unreachable(why) => {
+            eprintln!("woollamad: '{name}': {why}");
+            unreachable_response(name)
+        }
+        pool::PoolError::Device(msg) => coded(StatusCode::BAD_GATEWAY, "device_error", format!("{name}: device error: {msg}"), "server_error"),
+    }
 }
 
 fn engine_err_response(e: EngineError) -> Response {
@@ -552,7 +570,7 @@ fn engine_err_response(e: EngineError) -> Response {
 /// Returns the small `ForwardFailure` rather than a built `Response`: an `Err` carrying a whole
 /// `axum::Response` is over clippy's `result_large_err` threshold, and that cost is paid on the
 /// success path too, since a `Result` is as large as its largest variant. Callers that just want
-/// to relay the failure call `.into_response()`; the pooled path asks `model_may_be_gone()` first.
+/// to relay the failure call `.into_response(name)`; the pooled path asks `model_may_be_gone()` first.
 async fn forward_post(
     url: String,
     body: &Value,
@@ -569,6 +587,9 @@ async fn forward_post(
 /// that clippy's `result_large_err` rejects it. Carrying the message and building the response on
 /// demand keeps the error small and says what happened.
 enum ForwardFailure {
+    /// Nothing accepted the connection. As `ConnectionFailed` for the pool; for the caller it is
+    /// plainer: there is nobody there.
+    Refused(String),
     /// The connection did not work — reset, refused, closed mid-response. This is what a model
     /// instance being torn down looks like from here, so the pool must stop believing it is
     /// resident (#48).
@@ -581,14 +602,19 @@ enum ForwardFailure {
 
 impl ForwardFailure {
     fn model_may_be_gone(&self) -> bool {
-        matches!(self, ForwardFailure::ConnectionFailed(_))
+        matches!(self, ForwardFailure::ConnectionFailed(_) | ForwardFailure::Refused(_))
     }
 
-    fn into_response(self) -> Response {
-        let msg = match self {
-            ForwardFailure::ConnectionFailed(m) | ForwardFailure::Inconclusive(m) => m,
-        };
-        err_response(StatusCode::BAD_GATEWAY, msg, "server_error")
+    fn into_response(self, name: &str) -> Response {
+        match self {
+            ForwardFailure::Refused(why) => {
+                eprintln!("woollamad: '{name}': {why}");
+                unreachable_response(name)
+            }
+            ForwardFailure::ConnectionFailed(m) | ForwardFailure::Inconclusive(m) => {
+                coded(StatusCode::BAD_GATEWAY, "device_error", m, "server_error")
+            }
+        }
     }
 }
 
@@ -660,6 +686,8 @@ async fn send_classified(
             ForwardFailure::Inconclusive(format!(
                 "woollama: no answer from {url} within woollama's {limit}; the backend may still be working"
             ))
+        } else if e.is_connect() {
+            ForwardFailure::Refused(e.to_string())
         } else {
             ForwardFailure::ConnectionFailed(e.to_string())
         }
@@ -1151,7 +1179,7 @@ async fn native_stream(
     let req = ollama_native::to_native_request(fwd);
     let resp = match forward_post_stream(url, &req, headers).await {
         Ok(r) => r,
-        Err(e) => return e.into_response(),
+        Err(e) => return e.into_response(&inf.name),
     };
     if !resp.status().is_success() {
         return relay_json(resp).await;
@@ -1565,6 +1593,31 @@ async fn block_models(state: &AppState, inf: &engine::Inferencer) -> Response {
     resp
 }
 
+/// `GET /<name>/v1/status`: what this place is doing. It asks past the queue, answers within a second
+/// and never loads a model. `null` means that nobody could look, which is not the same as "nothing".
+async fn block_status(state: &AppState, inf: &engine::Inferencer) -> Response {
+    const PATIENCE: Duration = Duration::from_millis(900);
+    let name = &inf.name;
+    let headers = inf.auth_headers().unwrap_or_default();
+    if !tiiny::is_device(inf) {
+        let url = format!("{}/models", inf.base_url.trim_end_matches('/'));
+        let client = reqwest::Client::builder().redirect(woollama_engine::same_origin_redirects!()).timeout(PATIENCE).build();
+        let answers = match client {
+            Ok(c) => headers.iter().fold(c.get(url), |rb, (k, v)| rb.header(k, v)).send().await.is_ok(),
+            Err(_) => false,
+        };
+        return Json(json!({"name": name, "reachable": answers})).into_response();
+    }
+    let seen = tokio::time::timeout(PATIENCE, tiiny::running(inf)).await.ok().and_then(Result::ok);
+    let (running, waiting) = state.pools.get(name).map_or((0, 0), |(m, _)| m.counts());
+    let (loaded, loading) = seen.clone().unzip();
+    Json(json!({
+        "name": name, "reachable": seen.is_some(), "loaded": loaded, "loading": loading,
+        "running": running, "waiting": waiting,
+    }))
+    .into_response()
+}
+
 /// Live-query a provider's own `/v1/models`, filtered by its `model_patterns` (empty =
 /// all). Errors (missing key / unreachable / non-200) are the caller's cue to skip.
 async fn discover_models(inf: &engine::Inferencer) -> Result<Vec<String>, ()> {
@@ -1944,7 +1997,7 @@ async fn messages_create_inner(
     fwd["stream"] = json!(false);
     match forward_post(target_url, &fwd, &headers, 180).await {
         Ok(resp) => relay_json(resp).await,
-        Err(e) => e.into_response(),
+        Err(e) => e.into_response(&inf.name),
     }
 }
 
@@ -2049,7 +2102,7 @@ async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
     fwd["stream"] = json!(false);
     match forward_post(inf.chat_url(), &fwd, &headers, 180).await {
         Ok(resp) => relay_json(resp).await,
-        Err(e) => e.into_response(),
+        Err(e) => e.into_response(&inf.name),
     }
 }
 
@@ -2097,17 +2150,7 @@ async fn images_generations(State(state): State<Arc<AppState>>, Json(body): Json
     let _slot = match pool {
         Some((manager, gate)) => match gate.enter(&bare).await {
             Ok(s) => Some(s),
-            Err(pool::PoolError::Backpressure(secs)) => return backpressure_response(secs),
-            Err(pool::PoolError::Device(msg)) => {
-                return engine_err_response(EngineError::new(
-                    format!("device error: {msg}"),
-                    "server_error",
-                    502,
-                ));
-            }
-            Err(pool::PoolError::SwapBlocked) => {
-                return backpressure_response(manager.retry_after())
-            }
+            Err(e) => return pool_err(&inf.name, manager, e),
         },
         None => None,
     };
@@ -2119,7 +2162,7 @@ async fn images_generations(State(state): State<Arc<AppState>>, Json(body): Json
             if let (true, Some((manager, _))) = (e.model_may_be_gone(), pool) {
                 manager.mark_needs_reload(&bare);
             }
-            e.into_response()
+            e.into_response(&inf.name)
         }
     }
 }
@@ -2190,20 +2233,7 @@ async fn embeddings_inner(state: Arc<AppState>, body: Value) -> Response {
     let _slot = match pool {
         Some((manager, gate)) => match gate.enter(&bare).await {
             Ok(s) => Some(s),
-            Err(pool::PoolError::Backpressure(secs)) => return backpressure_response(secs),
-            Err(pool::PoolError::Device(msg)) => {
-                return engine_err_response(EngineError::new(
-                    format!("device error: {msg}"),
-                    "server_error",
-                    502,
-                ));
-            }
-            // As in the chat path: `enter` converts `SwapBlocked` to `Backpressure` once
-            // the queue timeout is spent, so this should be unreachable. Answer as
-            // backpressure rather than invent a status — capacity really is full.
-            Err(pool::PoolError::SwapBlocked) => {
-                return backpressure_response(manager.retry_after())
-            }
+            Err(e) => return pool_err(&inf.name, manager, e),
         },
         // An inferencer with no management URL (plain Ollama, a remote API) has no gate
         // and never had one here. Unchanged for those.
@@ -2218,7 +2248,7 @@ async fn embeddings_inner(state: Arc<AppState>, body: Value) -> Response {
             if let (true, Some((manager, _))) = (e.model_may_be_gone(), pool) {
                 manager.mark_needs_reload(&bare);
             }
-            e.into_response()
+            e.into_response(&inf.name)
         }
     }
 }
@@ -2233,7 +2263,7 @@ async fn passthrough_native(
     let req = ollama_native::to_native_request(fwd);
     let resp = match forward_post(url, &req, headers, 600).await {
         Ok(r) => r,
-        Err(e) => return e.into_response(),
+        Err(e) => return e.into_response(&inf.name),
     };
     if !resp.status().is_success() {
         return relay_json(resp).await;
@@ -2260,7 +2290,7 @@ async fn passthrough_stream_to(
 ) -> Response {
     let resp = match forward_post_stream(url, fwd, headers).await {
         Ok(r) => r,
-        Err(e) => return e.into_response(),
+        Err(e) => return e.into_response(inf_name),
     };
     if !resp.status().is_success() {
         return relay_json(resp).await;
@@ -2571,17 +2601,7 @@ async fn passthrough_pooled_to(
 
         let slot = match gate.enter(&real).await {
             Ok(s) => s,
-            Err(pool::PoolError::Backpressure(secs)) => return backpressure_response(secs),
-            Err(pool::PoolError::Device(msg)) => {
-                // Matches Python's `_error(f"device error: {e}", "server_error", 502)`
-                // in `router.py::_passthrough_pooled`.
-                return engine_err_response(EngineError::new(format!("device error: {msg}"), "server_error", 502));
-            }
-            // `Gate::enter` converts `SwapBlocked` into `Backpressure` once the caller's
-            // `queue_timeout` is spent, so it should be unreachable here. Answer as backpressure
-            // anyway rather than inventing a new status: if the conversion is ever missed, a client
-            // that retries is the right outcome, and a `503` is not a lie — capacity really is full.
-            Err(pool::PoolError::SwapBlocked) => return backpressure_response(manager.retry_after()),
+            Err(e) => return pool_err(&inf.name, manager, e),
         };
 
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -2596,7 +2616,7 @@ async fn passthrough_pooled_to(
                     if e.model_may_be_gone() {
                         manager.mark_needs_reload(&real);
                     }
-                    return e.into_response();
+                    return e.into_response(&inf.name);
                 }
             };
             if !resp.status().is_success() {
@@ -2620,7 +2640,7 @@ async fn passthrough_pooled_to(
                 if e.model_may_be_gone() {
                     manager.mark_needs_reload(&real);
                 }
-                e.into_response()
+                e.into_response(&inf.name)
             }
         };
         // `slot` drops here (end of scope), after the dispatch has completed.

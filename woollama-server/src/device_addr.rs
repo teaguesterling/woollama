@@ -39,11 +39,9 @@ async fn dispatch(state: Arc<AppState>, name: &str, rest: &str, req: Request) ->
             "not_found",
         );
     }
-    if req.method() == Method::GET && rest == "models" {
-        return match state.inferencers.resolve(name) {
-            Some(inf) => crate::block_models(&state, &inf).await,
-            None => crate::unreachable_response(name),
-        };
+    if req.method() == Method::GET && matches!(rest, "models" | "status") {
+        let Some(inf) = state.inferencers.resolve(name) else { return crate::unreachable_response(name) };
+        return if rest == "models" { crate::block_models(&state, &inf).await } else { crate::block_status(&state, &inf).await };
     }
     if req.method() != Method::POST || !matches!(rest, "chat/completions" | "messages" | "embeddings" | "images/generations") {
         return coded(
