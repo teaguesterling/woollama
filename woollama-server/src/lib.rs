@@ -38,6 +38,7 @@ pub mod binding;
 mod claude_code;
 mod config;
 mod conversations;
+mod device_addr;
 mod fabric;
 mod managed_agents;
 mod mcp_registry;
@@ -83,6 +84,10 @@ pub fn fatal_config_error() -> Option<String> {
         return Some(e);
     }
     if let Err(e) = config::load_capabilities() {
+        return Some(e);
+    }
+    // A block with a name woollama uses itself would have an address that never answers.
+    if let Err(e) = config::load_blocks() {
         return Some(e);
     }
     if let Err(e) = engine::Registry::from_config() {
@@ -160,6 +165,14 @@ pub fn check_config() -> i32 {
         Ok(_) => println!("inferencers.toml: OK"),
     }
 
+    match config::load_blocks() {
+        Err(e) => {
+            eprintln!("error: {e}");
+            errors += 1;
+        }
+        Ok(b) => println!("addresses: {}", b.iter().map(|n| format!("/{n}/v1")).collect::<Vec<_>>().join(", ")),
+    }
+
     if errors == 0 {
         println!("config OK");
         0
@@ -175,6 +188,8 @@ pub struct AppState {
     pub recipes: HashMap<String, config::Recipe>,
     pub registry: Arc<mcp_registry::McpRegistry>,
     pub inferencers: engine::Registry,
+    /// The inferencers somebody wrote in `inferencers.toml`, sorted: each has an address, `/<name>/v1`.
+    pub blocks: Vec<String>,
     /// One `(DeviceModelManager, Gate)` pair per management-capable inferencer
     /// (declares a `management_url`), built from `inferencers` at startup. Consulted
     /// by the chat passthrough to take the pooled (load-on-demand + queued) path.
@@ -230,6 +245,10 @@ pub async fn build_state() -> AppState {
     let capabilities = config::load_capabilities().unwrap_or_else(|e| {
         eprintln!("woollamad: capabilities load error: {e}");
         HashMap::new()
+    });
+    let blocks = config::load_blocks().unwrap_or_else(|e| {
+        eprintln!("woollamad: no device addresses: {e}");
+        Vec::new()
     });
     let anthropic_base_urls = config::load_anthropic_base_urls().unwrap_or_else(|e| {
         eprintln!("woollamad: anthropic_base_urls load error: {e}");
@@ -304,6 +323,7 @@ pub async fn build_state() -> AppState {
         recipes,
         registry,
         inferencers,
+        blocks,
         pools,
         mcp_specs: specs,
         capabilities,
@@ -427,17 +447,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tiiny/", get(tiiny::page))
         .route("/tiiny/api/devices", get(tiiny::devices_api))
         .route("/tiiny/api/devices/{name}/models", get(tiiny::models_api))
-        .route("/tiiny/api/devices/{name}/fit", get(tiiny::fit_api));
+        .route("/tiiny/api/devices/{name}/fit", get(tiiny::fit_api))
+        .merge(device_addr::routes());
     // Mount a transparent reverse-proxy at `/{id}/*` for each backend that offers one — the id
     // comes from `backend.id()`, so no backend name is hardcoded here. Reserved prefixes are
     // skipped so a backend can't shadow woollama's own surface.
-    const RESERVED: &[&str] = &["v1", "w1", "mcp", "tiiny"];
     for b in &state.pattern_backends {
         let id = b.id();
         if !b.proxies() {
             continue;
         }
-        if RESERVED.contains(&id) {
+        if config::RESERVED_NAMES.contains(&id) {
             eprintln!("woollamad: backend '{id}' proxy NOT mounted — reserved path prefix");
             continue;
         }
@@ -472,6 +492,12 @@ pub async fn serve_mcp_stdio(state: Arc<AppState>) -> Result<(), Box<dyn std::er
 
 fn err_response(status: StatusCode, message: impl Into<String>, kind: &str) -> Response {
     (status, Json(json!({"error": {"message": message.into(), "type": kind}}))).into_response()
+}
+
+/// An error with a stable `code` that a program can test. The message is for a person: it says what
+/// to do next.
+pub(crate) fn coded(status: StatusCode, code: &str, message: impl Into<String>, kind: &str) -> Response {
+    (status, Json(json!({"error": {"message": message.into(), "type": kind, "code": code}}))).into_response()
 }
 
 /// 503 + `Retry-After: <secs>` for a `pool::PoolError::Backpressure` — the one error

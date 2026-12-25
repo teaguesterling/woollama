@@ -646,6 +646,26 @@ fn parse_capabilities_doc(doc: &toml::Value) -> Result<HashMap<String, Capabilit
     Ok(out)
 }
 
+/// First path segments that woollama's own surface uses, and `woollama`, the recipe namespace.
+pub const RESERVED_NAMES: &[&str] = &["v1", "w1", "mcp", "tiiny", "woollama"];
+
+/// The names written under `[inferencers]`, sorted. Each one gets the address `/<name>/v1`, so a name
+/// that woollama uses itself is an error.
+pub fn load_blocks() -> Result<Vec<String>, String> {
+    let Some(doc) = read_inferencers_toml_doc()? else { return Ok(Vec::new()) };
+    parse_blocks(&doc, matches!(load_fabric_config(), Ok(Some(_))))
+}
+
+fn parse_blocks(doc: &toml::Value, fabric: bool) -> Result<Vec<String>, String> {
+    let Some(infs) = doc.get("inferencers").and_then(toml::Value::as_table) else { return Ok(Vec::new()) };
+    let mut names: Vec<String> = infs.keys().cloned().collect();
+    names.sort();
+    match names.iter().find(|n| RESERVED_NAMES.contains(&n.as_str()) || (fabric && n.as_str() == "fabric")) {
+        Some(n) => Err(format!("inferencers.toml: [inferencers.{n}] uses a name that woollama needs itself; pick another name")),
+        None => Ok(names),
+    }
+}
+
 /// Per-inferencer `anthropic_base_url` entries from `inferencers.toml`.
 ///
 /// An inferencer that sets `anthropic_base_url` speaks the Anthropic Messages API natively at
