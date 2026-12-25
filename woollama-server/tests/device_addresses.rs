@@ -456,6 +456,8 @@ async fn a_device_that_hangs_does_not_hold_up_its_model_list() {
         let base = router_env(&block("device-a", &dev, DEFAULT), &[("WOOLLAMA_INSTALLED_TTL_MS", ttl)]).await;
         assert_eq!(entry(&fetch(&base, "/device-a/v1/models").await, "vendor/chat-1")["loaded"], true);
         dev.with(|i| (i.mute, i.list_mute) = (true, true));
+        // What was read a moment ago still counts as known. Wait until it does not.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
         for _ in 0..2 {
             let started = Instant::now();
             let r = fetch(&base, "/device-a/v1/models").await;
