@@ -27,13 +27,41 @@ pub(crate) fn is_device(i: &engine::Inferencer) -> bool {
     i.management_url.is_some() && matches!(i.management_protocol.as_deref(), None | Some("device"))
 }
 
+/// Why a read of a device gave nothing.
+#[derive(Clone, Debug)]
+pub(crate) struct Failure {
+    /// Did the device answer? `None`: nobody asked it, because our own setup is wrong.
+    pub answered: Option<bool>,
+    pub why: String,
+}
+
+impl Failure {
+    pub fn silent(why: &str) -> Self {
+        Failure { answered: Some(false), why: why.into() }
+    }
+    fn answered(why: String) -> Self {
+        Failure { answered: Some(true), why }
+    }
+}
+/// A failure before any request: no key, no client.
+impl From<String> for Failure {
+    fn from(why: String) -> Self {
+        Failure { answered: None, why }
+    }
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
 /// The installed models, sorted by id. One read of the device.
-pub(crate) async fn installed(inf: &engine::Inferencer) -> Result<Vec<Model>, String> {
+pub(crate) async fn installed(inf: &engine::Inferencer) -> Result<Vec<Model>, Failure> {
     let base = inf.management_url.as_deref().unwrap_or_default();
     let h = inf.auth_headers().map_err(|e| e.message)?;
     let v = get_json(&client()?, base, "/api/v1/models/", &h).await?;
     if !v.is_array() && !v["data"].is_array() {
-        return Err("device sent no list".into());
+        return Err(Failure::answered("device sent no list".into()));
     }
     let mut out: Vec<Model> = items(&v)
         .into_iter()
@@ -45,7 +73,7 @@ pub(crate) async fn installed(inf: &engine::Inferencer) -> Result<Vec<Model>, St
 }
 
 /// (loaded, loading) model ids, each sorted. One read of the device.
-pub(crate) async fn running(inf: &engine::Inferencer) -> Result<(Vec<String>, Vec<String>), String> {
+pub(crate) async fn running(inf: &engine::Inferencer) -> Result<(Vec<String>, Vec<String>), Failure> {
     let base = inf.management_url.as_deref().unwrap_or_default();
     let h = inf.auth_headers().map_err(|e| e.message)?;
     let v = get_json(&client()?, base, "/api/v1/models/running", &h).await?;
@@ -104,17 +132,17 @@ fn client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("http client: {e}"))
 }
 
-async fn get_json(c: &reqwest::Client, base: &str, path: &str, h: &HashMap<String, String>) -> Result<Value, String> {
+async fn get_json(c: &reqwest::Client, base: &str, path: &str, h: &HashMap<String, String>) -> Result<Value, Failure> {
     let mut rb = c.get(format!("{}{path}", base.trim_end_matches('/')));
     for (k, v) in h {
         rb = rb.header(k, v);
     }
-    let r = rb.send().await.map_err(|e| if e.is_timeout() { "timed out".into() } else if e.is_connect() { "unreachable".into() } else { "request failed".to_string() })?;
+    let r = rb.send().await.map_err(|e| Failure::silent(if e.is_timeout() { "timed out" } else if e.is_connect() { "unreachable" } else { "request failed" }))?;
     let status = r.status();
     if !status.is_success() {
-        return Err(format!("device answered {status}"));
+        return Err(Failure::answered(format!("device answered {status}")));
     }
-    r.json().await.map_err(|_| "device sent invalid JSON".to_string())
+    r.json().await.map_err(|_| Failure::answered("device sent invalid JSON".into()))
 }
 
 /// The array inside a list response: a bare array, or under `data` (both references accept both).
@@ -319,7 +347,7 @@ pub(crate) async fn fit_api(State(state): State<Arc<AppState>>, Path(name): Path
     let base = inf.management_url.as_deref().unwrap_or_default();
     let got = match (inf.auth_headers(), client()) {
         (Ok(h), Ok(c)) => get_json(&c, base, &format!("/api/v1/models/{model}/unload_candidate"), &h).await,
-        _ => Err("no usable device client".to_string()),
+        _ => Err("no usable device client".to_string().into()),
     };
     let mut o = json!({"name": name, "model": model, "unload_required": null, "npu_required": null, "npu_available": null, "evicts": null});
     match got {
@@ -336,7 +364,7 @@ pub(crate) async fn fit_api(State(state): State<Arc<AppState>>, Path(name): Path
                 o["error"] = json!("device sent no unload_required");
             }
         }
-        Err(e) => o["error"] = json!(e),
+        Err(e) => o["error"] = json!(e.why),
     }
     Json(o).into_response()
 }

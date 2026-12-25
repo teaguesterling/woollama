@@ -1555,8 +1555,10 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
 /// could not see, NOT that nothing is loaded — saying "no" there would be the same conflation
 /// `Residency::current` exists to prevent.
 async fn loaded_now(state: &AppState, name: &str) -> Option<std::collections::HashSet<String>> {
+    // `loaded` is an extra in a list. A device that hangs may not hold up the list for it.
+    const PATIENCE: Duration = Duration::from_secs(2);
     let (manager, _) = state.pools.get(name)?;
-    let r = manager.residency().await;
+    let r = tokio::time::timeout(PATIENCE, manager.residency()).await.ok()?;
     r.current.then(|| r.models.into_iter().collect())
 }
 
@@ -1565,9 +1567,13 @@ async fn loaded_now(state: &AppState, name: &str) -> Option<std::collections::Ha
 async fn block_models(state: &AppState, inf: &engine::Inferencer) -> Response {
     let name = &inf.name;
     let (models, current) = if tiiny::is_device(inf) {
-        match state.installed.get(inf).await {
-            Some(list) => (list.models, list.current),
-            None => return unreachable_response(name),
+        match state.installed.get_or_why(inf).await {
+            Ok(list) => (list.models, list.current),
+            Err(f) if f.answered == Some(false) => return unreachable_response(name),
+            Err(f) => {
+                let m = format!("{name}: could not read its models: {f}");
+                return coded(StatusCode::BAD_GATEWAY, "device_error", m, "server_error");
+            }
         }
     } else {
         let mut ids = inf.models.clone();
@@ -1582,7 +1588,7 @@ async fn block_models(state: &AppState, inf: &engine::Inferencer) -> Response {
         ids.dedup();
         (ids.into_iter().map(|id| installed::Model { id, kind: None }).collect(), true)
     };
-    let loaded = loaded_now(state, name).await;
+    let loaded = if current { loaded_now(state, name).await } else { None };
     let base = |id: &str| json!({"id": id, "object": "model", "owned_by": name});
     let mut data: Vec<Value> = inf.virtual_models.keys().map(|k| base(k)).collect();
     for m in models.iter().filter(|m| !inf.virtual_models.contains_key(&m.id)) {
@@ -1617,14 +1623,22 @@ async fn block_status(state: &AppState, inf: &engine::Inferencer) -> Response {
         };
         return Json(json!({"name": name, "reachable": answers})).into_response();
     }
-    let seen = tokio::time::timeout(PATIENCE, tiiny::running(inf)).await.ok().and_then(Result::ok);
+    let seen = tokio::time::timeout(PATIENCE, tiiny::running(inf)).await;
+    let seen = seen.unwrap_or_else(|_| Err(tiiny::Failure::silent("no answer in time")));
+    let (reachable, error) = match &seen {
+        Ok(_) => (Some(true), None),
+        Err(f) => (f.answered, (f.answered != Some(false)).then(|| f.why.clone())),
+    };
     let (running, waiting) = state.pools.get(name).map_or((0, 0), |(m, _)| m.counts());
-    let (loaded, loading) = seen.clone().unzip();
-    Json(json!({
-        "name": name, "reachable": seen.is_some(), "loaded": loaded, "loading": loading,
+    let (loaded, loading) = seen.ok().unzip();
+    let mut out = json!({
+        "name": name, "reachable": reachable, "loaded": loaded, "loading": loading,
         "running": running, "waiting": waiting,
-    }))
-    .into_response()
+    });
+    if let Some(e) = error {
+        out["error"] = json!(e);
+    }
+    Json(out).into_response()
 }
 
 /// Live-query a provider's own `/v1/models`, filtered by its `model_patterns` (empty =
@@ -2357,7 +2371,7 @@ async fn refuse_model(state: &AppState, inf: &engine::Inferencer, bare: &str, ca
 
     let mut list = state.installed.get(inf).await;
     if list.as_ref().is_some_and(|l| l.find(model).is_none()) {
-        list = state.installed.read(inf, installed::SURE_AGE).await;
+        list = state.installed.read(inf, installed::SURE_AGE).await.ok();
     }
     let found = list.as_ref().and_then(|l| l.find(model));
     // An empty list says nothing: a device that is starting sends one.
@@ -2934,6 +2948,9 @@ async fn claude_resume_turn(state: &AppState, conv_id: &str, model: &str, messag
 /// prior + new, runs STATELESS inference, and writes the turn back.
 async fn store_backed_turn(state: &AppState, conv_id: &str, model: &str, messages: &Value, options: Option<Value>) -> Result<String, EngineError> {
     let store = state.store.clone().ok_or_else(|| EngineError::new("no conversation store configured", "server_error", 500))?;
+    // The model can come from the stored conversation, so no check on the request has seen it. Before
+    // the store is asked for a thread, or a refusal leaves one behind.
+    check_blocked(state, model)?;
     let mut native_id = {
         let t = state.conversations.table.lock().await;
         t.get(conv_id).and_then(|c| c.native_id.clone())

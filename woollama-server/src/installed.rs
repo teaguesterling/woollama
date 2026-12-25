@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use woollama_engine as engine;
 
-use crate::tiiny;
+use crate::tiiny::{self, Failure};
 
 /// This sits on the request path, so a device that does not answer may not cost much.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -62,7 +62,7 @@ pub(crate) fn kind_serves(kind: &str, capability: &str) -> Option<bool> {
 struct Entry {
     models: Option<Vec<Model>>,
     read_at: Option<Instant>,
-    failed_at: Option<Instant>,
+    failed: Option<(Instant, Failure)>,
 }
 
 pub struct InstalledCache {
@@ -78,32 +78,40 @@ impl InstalledCache {
         InstalledCache { ttl: ttl.unwrap_or(DEFAULT_TTL), devices: Mutex::default() }
     }
 
-    /// The list for showing. `None`: this inferencer is no device, or its device never answered.
+    /// The list for showing. `None`: this inferencer is no device, or no list was ever read.
     pub(crate) async fn get(&self, inf: &engine::Inferencer) -> Option<List> {
+        self.read(inf, self.ttl).await.ok()
+    }
+
+    /// As `get`, with the reason when there is no list.
+    pub(crate) async fn get_or_why(&self, inf: &engine::Inferencer) -> Result<List, Failure> {
         self.read(inf, self.ttl).await
     }
 
     /// The list, read again if it is older than `max_age` (or than the TTL, if that is shorter).
-    pub(crate) async fn read(&self, inf: &engine::Inferencer, max_age: Duration) -> Option<List> {
+    pub(crate) async fn read(&self, inf: &engine::Inferencer, max_age: Duration) -> Result<List, Failure> {
         if !tiiny::is_device(inf) {
-            return None;
+            return Err(format!("'{}' is not a device", inf.name).into());
         }
-        let key = inf.management_url.as_deref()?.trim().trim_end_matches('/').to_ascii_lowercase();
+        let key = inf.management_url.as_deref().unwrap_or_default().trim().trim_end_matches('/').to_ascii_lowercase();
         let cell = self.devices.lock().unwrap().entry(key).or_default().clone();
         let mut e = cell.lock().await;
         let within = |at: Option<Instant>, age: Duration| at.is_some_and(|t| t.elapsed() < age);
-        if !within(e.read_at, max_age.min(self.ttl)) && !within(e.failed_at, RETRY_AGE) {
+        if !within(e.read_at, max_age.min(self.ttl)) && !within(e.failed.as_ref().map(|f| f.0), RETRY_AGE) {
             let read = tokio::time::timeout(READ_TIMEOUT, tiiny::installed(inf)).await;
-            match read.unwrap_or_else(|_| Err("no answer in time".into())) {
-                Ok(models) => *e = Entry { models: Some(models), read_at: Some(Instant::now()), failed_at: None },
+            match read.unwrap_or_else(|_| Err(Failure::silent("no answer in time"))) {
+                Ok(models) => *e = Entry { models: Some(models), read_at: Some(Instant::now()), failed: None },
                 Err(why) => {
                     eprintln!("woollamad: could not read the installed models of '{}': {why}", inf.name);
-                    e.failed_at = Some(Instant::now());
+                    e.failed = Some((Instant::now(), why));
                 }
             }
         }
-        let current = e.failed_at.is_none();
-        e.models.clone().map(|models| List { models, current })
+        match (&e.models, &e.failed) {
+            (Some(models), failed) => Ok(List { models: models.clone(), current: failed.is_none() }),
+            (None, Some((_, why))) => Err(why.clone()),
+            (None, None) => Err(Failure::silent("not read yet")),
+        }
     }
 }
 

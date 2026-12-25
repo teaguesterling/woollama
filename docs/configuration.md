@@ -484,6 +484,7 @@ ids. Set a client's base URL to it, and type the model as the backend names it:
 
 ```bash
 curl http://127.0.0.1:<port>/device/v1/chat/completions \
+  -H 'content-type: application/json' \
   -d '{"model": "vendor/chat-1", "messages": [{"role": "user", "content": "Hi"}]}'
 ```
 
@@ -493,7 +494,7 @@ curl http://127.0.0.1:<port>/device/v1/chat/completions \
 | `POST /<name>/v1/messages` | As `/v1/messages`; needs `anthropic_base_url` |
 | `POST /<name>/v1/embeddings`, `/images/generations` | As the same paths under `/v1` |
 | `GET /<name>/v1/models` | What this inferencer can serve. For a device: what it has **installed**, with `kind` and `loaded` |
-| `GET /<name>/v1/status` | For a device: `reachable`, `loaded`, `loading`, and how many requests are `running` and `waiting`. It answers within a second and never loads a model. For other inferencers: only `reachable` |
+| `GET /<name>/v1/status` | For a device: `reachable`, `loaded`, `loading`, and how many requests are `running` and `waiting`. It answers within a second and never loads a model. If the device refuses the question, `error` says why. For other inferencers: only `reachable` |
 
 - An address is a second name, not a second way in. A request there and a request at `/v1` share one
   queue, so `parallel` holds over both.
@@ -523,7 +524,7 @@ These errors carry a stable `error.code`. On `/v1/messages` they have the Anthro
 | 503 | `device_busy` | The queue is full or the wait was too long. `Retry-After` is set |
 | 503 | `model_loading` | The load took longer than `load_timeout` and goes on. `Retry-After: 30` |
 | 502 | `device_unreachable` | Nothing answered |
-| 502 | `device_error` | The device answered with a failure |
+| 502 | `device_error` | The device answered with a failure, or woollama has no key to ask it with |
 
 A model is refused only when woollama is sure. With no list, or a model whose kind the device does not
 give, the request goes to the device.
