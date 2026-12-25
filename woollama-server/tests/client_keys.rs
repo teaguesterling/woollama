@@ -134,3 +134,430 @@ fn check_config_reads_the_clients() {
     assert_eq!(code, 1);
     assert!(err.contains("clients.toml") && err.contains("device-x"), "{err}");
 }
+
+// --- the running daemon ---------------------------------------------------------
+//
+// These drive the real binary: which listener asks for a key, and what the access line says, is
+// decided in `main`, and a test of the library alone would not see it.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use futures::StreamExt;
+use serde_json::{json, Value};
+
+const TOKEN: &str = "the-shared-token";
+
+/// A device that writes down every request it gets.
+#[derive(Clone)]
+struct Device {
+    seen: Arc<Mutex<Vec<String>>>,
+    url: String,
+}
+
+impl Device {
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+async fn answer(State(seen): State<Arc<Mutex<Vec<String>>>>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    seen.lock().unwrap().push(path.clone());
+    let bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let id = "vendor/chat-1";
+    if path.ends_with("/running") {
+        return Json(json!({"running": [id], "instances": {"running": [{"model_id": id, "status": "running"}]}})).into_response();
+    }
+    if path == "/api/v1/models/" {
+        return Json(json!([{"model_id": id, "type": "Text Generation"}, {"model_id": "vendor/embed-1", "type": "Text Embedding"}, {"model_id": "vendor/image-1", "type": "Text-to-Image"}])).into_response();
+    }
+    if body["stream"] == true {
+        // One event each 200 ms, until the client goes away or the prompt says "short".
+        let n = if body["messages"][0]["content"] == "short" { 3 } else { 1000 };
+        let events = futures::stream::iter(0..n).then(|i| async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok::<_, std::io::Error>(format!("data: {{\"n\":{i}}}\n\n"))
+        });
+        return ([("content-type", "text/event-stream")], Body::from_stream(events)).into_response();
+    }
+    if body["messages"][0]["content"] == "slow" {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    Json(json!({"choices": [{"message": {"role": "assistant", "content": "ok"}}], "data": []})).into_response()
+}
+
+async fn device() -> Device {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(answer).with_state(seen.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Device { seen, url }
+}
+
+struct Daemon {
+    child: std::process::Child,
+    dir: tempfile::TempDir,
+    base: String,
+    a: Device,
+    b: Device,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Daemon {
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+    }
+    /// Wait for a line of the log that holds every one of `parts`.
+    async fn line(&self, parts: &[&str]) -> String {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let log = self.log();
+            if let Some(l) = log.lines().find(|l| parts.iter().all(|p| l.contains(p))) {
+                return l.to_string();
+            }
+            assert!(Instant::now() < end, "no line with {parts:?} in:\n{log}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+    fn write_clients(&self, text: &str) {
+        std::fs::write(self.dir.path().join("clients.toml"), text).unwrap();
+    }
+    async fn call(&self, key: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut r = reqwest::Client::new().request(method.parse().unwrap(), format!("{}{path}", self.base));
+        if !key.is_empty() {
+            r = r.bearer_auth(key);
+        }
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let r = r.send().await.unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+}
+
+fn ask(model: &str) -> Value {
+    json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+fn config(dir: &std::path::Path, a: &Device, b: &Device, clients: Option<&str>) {
+    let block = |n: &str, d: &Device| {
+        format!("[inferencers.{n}]\nbase_url = \"{u}/v1\"\nanthropic_base_url = \"{u}/v1\"\nmanagement_url = \"{u}\"\nparallel = 4\nvirtual = {{ default = \"vendor/chat-1\" }}\n", u = d.url)
+    };
+    std::fs::write(dir.join("mcp.json"), r#"{"mcpServers": {}}"#).unwrap();
+    std::fs::write(dir.join("recipes.toml"), "[recipes.tidy]\ninferencer = \"device-b/vendor/chat-1\"\nsystem = \"Tidy.\"\n").unwrap();
+    std::fs::write(dir.join("inferencers.toml"), block("device-a", a) + &block("device-b", b)).unwrap();
+    if let Some(c) = clients {
+        std::fs::write(dir.join("clients.toml"), c).unwrap();
+    }
+}
+
+async fn daemon(clients: Option<&str>, token: bool) -> Daemon {
+    let (a, b) = (device().await, device().await);
+    let dir = tempfile::Builder::new().prefix("w").tempdir().unwrap();
+    config(dir.path(), &a, &b, clients);
+    std::fs::create_dir(dir.path().join("r")).unwrap();
+    let log = std::fs::File::create(dir.path().join("log")).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_woollamad"));
+    cmd.env("WOOLLAMA_CONFIG_DIR", dir.path())
+        .env("XDG_RUNTIME_DIR", dir.path().join("r"))
+        .env("WOOLLAMA_STATE_DIR", dir.path().join("r"))
+        .env("WOOLLAMA_EXAMPLES_DIR", "/nonexistent-for-test")
+        .env("WOOLLAMA_ADDRESS", "127.0.0.1:0")
+        .env_remove("WOOLLAMA_TOKEN")
+        .stdout(std::process::Stdio::null())
+        .stderr(log);
+    if token {
+        cmd.env("WOOLLAMA_TOKEN", TOKEN);
+    }
+    let mut d = Daemon { child: cmd.spawn().unwrap(), dir, base: String::new(), a, b };
+    let line = d.line(&["HTTP loopback:"]).await;
+    d.base = line.split_whitespace().last().unwrap().to_string();
+    d
+}
+
+/// A key and its block, with `more` in place of the empty `allow`.
+fn client(name: &str, more: &str) -> (String, String) {
+    let (key, block) = new_key(name);
+    (key, block.replace("allow  = []", more))
+}
+
+const ALLOW_A: &str = "allow = [\"device-a\"]";
+
+#[tokio::test]
+async fn a_key_is_checked_and_the_log_names_it() {
+    let (key, block) = client("laptop", ALLOW_A);
+    let d = daemon(Some(&block), true).await;
+    let near = format!("{}{}", &key[..46], if key.ends_with('A') { "B" } else { "A" });
+    for (k, want) in [(key.as_str(), 200), (TOKEN, 200), ("", 401), ("wrong", 401), (&near, 401), (&new_key("laptop").0, 401)] {
+        let (status, body) = d.call(k, "GET", "/v1/models", None).await;
+        assert_eq!(status, want, "{body}");
+    }
+    let (status, body) = d.call(&key, "POST", "/device-a/v1/chat/completions", Some(ask("vendor/chat-1"))).await;
+    assert_eq!(status, 200, "{body}");
+    let line = d.line(&["POST /device-a/v1/chat/completions 200", "route=device-a", "key=laptop"]).await;
+    assert!(line.split_whitespace().last().unwrap().starts_with("caller="), "caller= stays last: {line}");
+    d.call(TOKEN, "POST", "/v1/chat/completions", Some(ask("device-b/vendor/chat-1"))).await;
+    d.line(&["POST /v1/chat/completions 200", "route=device-b", "key=shared"]).await;
+
+    // A client that gives up leaves its name too.
+    let slow = json!({"model": "device-a/vendor/chat-1", "messages": [{"role": "user", "content": "slow"}]});
+    let r = reqwest::Client::new().post(format!("{}/v1/chat/completions", d.base)).bearer_auth(&key).json(&slow);
+    assert!(r.timeout(Duration::from_millis(300)).send().await.is_err());
+    d.line(&["499", "origin=cancelled", "key=laptop"]).await;
+
+    let log = d.log();
+    assert!(!log.contains(&key) && !log.contains(&near) && !log.contains(TOKEN), "a key is in the log");
+}
+
+#[tokio::test]
+async fn the_unix_socket_needs_no_key_and_has_everything() {
+    let (_, block) = client("laptop", ALLOW_A);
+    let d = daemon(Some(&block), true).await;
+    let text = tokio::task::spawn_blocking({
+        let dir = d.dir.path().join("r");
+        move || {
+            let sock = find_socket(&dir).expect("no socket");
+            let mut s = std::os::unix::net::UnixStream::connect(sock).unwrap();
+            s.write_all(b"GET /v1/tools HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+            let mut t = String::new();
+            s.read_to_string(&mut t).unwrap();
+            t
+        }
+    })
+    .await
+    .unwrap();
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+}
+
+fn find_socket(dir: &std::path::Path) -> Option<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let t = e.file_type().ok()?;
+        if t.is_dir() { find_socket(&e.path()) } else { t.is_socket().then(|| e.path()) }
+    })
+}
+
+#[tokio::test]
+async fn with_clients_and_no_token_a_local_caller_needs_a_key_too() {
+    let (key, block) = client("laptop", ALLOW_A);
+    let d = daemon(Some(&block), false).await;
+    assert_eq!(d.call("", "GET", "/v1/models", None).await.0, 401);
+    assert_eq!(d.call(&key, "GET", "/v1/models", None).await.0, 200);
+}
+
+#[tokio::test]
+async fn an_address_on_the_network_needs_a_token_or_a_client() {
+    let (_, block) = client("laptop", ALLOW_A);
+    for (clients, starts) in [(None, false), (Some(block.as_str()), true)] {
+        let (a, b) = (device().await, device().await);
+        let dir = tempfile::Builder::new().prefix("w").tempdir().unwrap();
+        config(dir.path(), &a, &b, clients);
+        let log = std::fs::File::create(dir.path().join("log")).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_woollamad"))
+            .env("WOOLLAMA_CONFIG_DIR", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("WOOLLAMA_EXAMPLES_DIR", "/nonexistent-for-test")
+            .env("WOOLLAMA_ADDRESS", "0.0.0.0:0")
+            .env_remove("WOOLLAMA_TOKEN")
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let started = loop {
+            let text = std::fs::read_to_string(dir.path().join("log")).unwrap();
+            if text.contains("HTTP loopback:") {
+                break true;
+            }
+            if child.try_wait().unwrap().is_some() {
+                break false;
+            }
+            assert!(Instant::now() < end, "neither started nor stopped: {text}");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(started, starts, "clients: {}", clients.is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_key_without_full_reaches_a_fixed_list_of_paths() {
+    let (key, block) = client("laptop", ALLOW_A);
+    let (page, page_block) = client("status-page", "allow = []\npage = true");
+    let (admin, admin_block) = client("admin", "allow = [\"device-a\"]\nfull = true");
+    let d = daemon(Some(&format!("{block}{page_block}{admin_block}")), true).await;
+    let closed = [
+        ("POST", "/mcp"), ("GET", "/mcp"), ("GET", "/v1/tools"), ("POST", "/v1/responses"), ("GET", "/v1/conversations"),
+        ("POST", "/v1/conversations"), ("GET", "/v1/conversations/x/items"), ("GET", "/w1/patterns"), ("POST", "/w1/patterns/tidy/run"),
+        ("GET", "/w1/v1/x"), ("GET", "/tiiny/"), ("GET", "/tiiny/api/devices"), ("GET", "/some/new/path"), ("GET", "/"), ("GET", "//mcp"), ("GET", "/%6dcp"),
+    ];
+    for (method, path) in closed {
+        let body = (method == "POST").then(|| json!({}));
+        let (status, r) = d.call(&key, method, path, body.clone()).await;
+        assert_eq!((status, r["error"]["code"].as_str()), (403, Some("needs_full")), "{method} {path}: {r}");
+        assert_ne!(d.call(&admin, method, path, body).await.0, 403, "full: {method} {path}");
+    }
+    d.line(&["GET /v1/tools 403", "key=laptop"]).await;
+
+    assert_eq!(d.call(&page, "GET", "/tiiny/", None).await.0, 200);
+    assert_eq!(d.call(&page, "GET", "/tiiny/api/devices", None).await.0, 200);
+    for (method, path) in [("GET", "/v1/models"), ("POST", "/device-a/v1/chat/completions"), ("GET", "/device-a/v1/status"), ("POST", "/tiiny/"), ("GET", "/tiinyx"), ("GET", "/mcp")] {
+        let body = (method == "POST").then(|| ask("vendor/chat-1"));
+        assert_eq!(d.call(&page, method, path, body).await.0, 403, "page key: {method} {path}");
+    }
+}
+
+/// Every way to name a model of `device-b`: (path, body).
+fn ways_to_b() -> Vec<(&'static str, Value)> {
+    let mut stream = ask("device-b/vendor/chat-1");
+    stream["stream"] = json!(true);
+    vec![
+        ("/v1/chat/completions", ask("device-b/vendor/chat-1")),
+        ("/v1/chat/completions", stream),
+        ("/v1/chat/completions", ask("device-b/default")),
+        ("/v1/messages", ask("device-b/vendor/chat-1")),
+        ("/v1/embeddings", json!({"model": "device-b/vendor/embed-1", "input": "x"})),
+        ("/v1/images/generations", json!({"model": "device-b/vendor/image-1", "prompt": "x"})),
+        ("/device-b/v1/chat/completions", ask("vendor/chat-1")),
+        ("/device-b/v1/messages", ask("vendor/chat-1")),
+        ("/device-b/v1/embeddings", json!({"model": "vendor/embed-1", "input": "x"})),
+        ("/device-b/v1/images/generations", json!({"model": "vendor/image-1", "prompt": "x"})),
+        // The name in the body must not win over the address, nor the other way round.
+        ("/device-a/v1/chat/completions", ask("../device-b/vendor/chat-1")),
+    ]
+}
+
+#[tokio::test]
+async fn allow_holds_on_every_path_that_takes_a_model() {
+    let (key, block) = client("laptop", ALLOW_A);
+    let d = daemon(Some(&block), true).await;
+    for (path, body) in ways_to_b() {
+        let (status, r) = d.call(&key, "POST", path, Some(body.clone())).await;
+        if path.starts_with("/device-a") {
+            assert_ne!(status, 200, "{r}");
+            continue;
+        }
+        assert_eq!(status, 403, "{path} {body}: {r}");
+        if path.ends_with("/messages") {
+            assert_eq!((r["type"].as_str(), r["error"]["type"].as_str()), (Some("error"), Some("permission_error")), "{r}");
+        } else {
+            assert_eq!(r["error"]["code"], "not_allowed", "{path}: {r}");
+        }
+        assert_eq!(r["error"]["message"], "The key \"laptop\" may not use device-b. It may use: device-a.", "{path}");
+    }
+    for path in ["/device-b/v1/models", "/device-b/v1/status"] {
+        assert_eq!(d.call(&key, "GET", path, None).await.0, 403, "{path}");
+    }
+    assert_eq!(d.call(&key, "POST", "/v1/chat/completions", Some(ask("openai/gpt-x"))).await.1["error"]["code"], "not_allowed");
+    assert_eq!(d.call(&key, "POST", "/v1/chat/completions", Some(ask("woollama/tidy"))).await.1["error"]["code"], "needs_full");
+    assert_eq!(d.b.seen(), Vec::<String>::new(), "device-b got a request");
+    assert_eq!(d.a.seen().iter().filter(|p| p.contains("chat")).count(), 0);
+
+    // And the same key works where it may.
+    for (path, body) in [
+        ("/v1/chat/completions", ask("device-a/default")),
+        ("/v1/messages", ask("device-a/vendor/chat-1")),
+        ("/v1/embeddings", json!({"model": "device-a/vendor/embed-1", "input": "x"})),
+        ("/v1/images/generations", json!({"model": "device-a/vendor/image-1", "prompt": "x"})),
+        ("/device-a/v1/messages", ask("vendor/chat-1")),
+    ] {
+        let (status, r) = d.call(&key, "POST", path, Some(body)).await;
+        assert_eq!(status, 200, "{path}: {r}");
+    }
+}
+
+#[tokio::test]
+async fn full_opens_paths_and_not_devices() {
+    let (key, block) = client("admin", "allow = [\"device-a\"]\nfull = true");
+    let d = daemon(Some(&block), true).await;
+    // The recipe `tidy` runs on device-b.
+    for (path, body) in [
+        ("/v1/chat/completions", ask("woollama/tidy")),
+        ("/w1/patterns/tidy/run", json!({"input": "x"})),
+        ("/w1/patterns/tidy/run", json!({"input": "x", "stream": true})),
+        ("/v1/responses", json!({"model": "woollama/tidy", "input": "x"})),
+        ("/v1/responses", json!({"model": "device-b/vendor/chat-1", "input": "x"})),
+        ("/v1/responses", json!({"model": "claude-code/x", "input": "x"})),
+    ] {
+        let (status, r) = d.call(&key, "POST", path, Some(body.clone())).await;
+        assert_eq!((status, r["error"]["code"].as_str()), (403, Some("not_allowed")), "{path} {body}: {r}");
+    }
+    assert_eq!(d.b.seen(), Vec::<String>::new());
+
+    // The same recipe through the `chat` tool of /mcp, where another task runs the call.
+    let c = reqwest::Client::new();
+    let mcp = |session: Option<String>, body: Value| {
+        let mut r = c.post(format!("{}/mcp", d.base)).bearer_auth(&key).header("accept", "application/json, text/event-stream").json(&body);
+        if let Some(s) = session {
+            r = r.header("mcp-session-id", s);
+        }
+        r.send()
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    let r = mcp(None, init).await.unwrap();
+    assert_eq!(r.status(), 200);
+    let session = r.headers()["mcp-session-id"].to_str().unwrap().to_string();
+    let _ = r.text().await;
+    mcp(Some(session.clone()), json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await.unwrap();
+    let call = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "chat", "arguments": {"recipe": "tidy", "messages": [{"role": "user", "content": "x"}]}}});
+    let text = mcp(Some(session), call).await.unwrap().text().await.unwrap();
+    assert!(text.contains("may not use device-b"), "{text}");
+    assert_eq!(d.b.seen(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn lists_and_errors_do_not_name_what_a_key_may_not_use() {
+    let (key, block) = client("laptop", ALLOW_A);
+    let d = daemon(Some(&block), true).await;
+    let (_, r) = d.call(&key, "GET", "/v1/models", None).await;
+    let ids: Vec<&str> = r["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert!(!ids.is_empty() && ids.iter().all(|i| i.starts_with("device-a/")), "{ids:?}");
+
+    let (status, r) = d.call(&key, "POST", "/device-a/v1/chat/completions", Some(ask("vendor/other"))).await;
+    assert_eq!((status, r["error"]["code"].as_str()), (404, Some("model_not_installed")), "{r}");
+    assert!(!r.to_string().contains("device-b"), "{r}");
+    assert_eq!(d.b.seen(), Vec::<String>::new(), "device-b was asked");
+
+    let (_, r) = d.call(&key, "GET", "/device-x/v1/models", None).await;
+    assert!(!r.to_string().contains("device-b"), "{r}");
+    let (_, all) = d.call(TOKEN, "GET", "/v1/models", None).await;
+    let text = all.to_string();
+    assert!(text.contains("device-b/") && text.contains("woollama/tidy"), "the shared token sees everything: {text}");
+}
+
+/// A listener that somebody adds without the key layer must not be open.
+#[tokio::test]
+async fn with_clients_a_router_without_the_key_layer_refuses() {
+    let (a, b) = (device().await, device().await);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, block) = client("laptop", ALLOW_A);
+    config(dir.path(), &a, &b, Some(&block));
+    std::env::set_var("WOOLLAMA_CONFIG_DIR", dir.path()); // the only in-process router of this file
+    let state = Arc::new(woollama_server::build_state().await);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, woollama_server::router(state)).await.unwrap() });
+    for (path, body) in ways_to_b() {
+        let r = reqwest::Client::new().post(format!("{base}{path}")).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), 403, "{path}");
+    }
+    assert_eq!(reqwest::get(format!("{base}/v1/tools")).await.unwrap().status(), 403);
+    assert!(a.seen().is_empty() && b.seen().is_empty());
+}
