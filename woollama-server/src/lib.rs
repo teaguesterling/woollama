@@ -523,6 +523,11 @@ fn unreachable_response(name: &str) -> Response {
     coded(StatusCode::BAD_GATEWAY, "device_unreachable", format!("{name} did not answer."), "server_error")
 }
 
+fn no_answer_line(name: &str, why: &str) -> String {
+    let why: String = why.chars().take(400).collect();
+    format!("woollamad: '{name}' did not answer: {why:?}")
+}
+
 /// The one answer for each way a device can fail to take a request.
 ///
 /// 503 means "come back": it carries `Retry-After`, and the message counts what is ahead of the
@@ -548,7 +553,7 @@ fn pool_err(name: &str, manager: &pool::DeviceModelManager, e: pool::PoolError) 
             later("model_loading", format!("\"{model}\" is still loading on {name} after {secs} s."), 30)
         }
         pool::PoolError::Unreachable(why) => {
-            eprintln!("woollamad: '{name}': {why}");
+            eprintln!("{}", no_answer_line(name, &why));
             unreachable_response(name)
         }
         pool::PoolError::Device(msg) => coded(StatusCode::BAD_GATEWAY, "device_error", format!("{name}: device error: {msg}"), "server_error"),
@@ -608,7 +613,7 @@ impl ForwardFailure {
     fn into_response(self, name: &str) -> Response {
         match self {
             ForwardFailure::Refused(why) => {
-                eprintln!("woollamad: '{name}': {why}");
+                eprintln!("{}", no_answer_line(name, &why));
                 unreachable_response(name)
             }
             ForwardFailure::ConnectionFailed(m) | ForwardFailure::Inconclusive(m) => {
@@ -1247,6 +1252,9 @@ async fn orchestrate_stream(
         });
         return sse_response(body);
     }
+    if let Err(e) = check_blocked(&state, &recipe.inferencer) {
+        return engine_err_response(e);
+    }
     let recipe_val = recipe.to_value();
     let provider: Arc<dyn engine::ToolProvider> =
         Arc::new(mcp_registry::RegistryToolProvider { reg: state.registry.clone() });
@@ -1424,6 +1432,7 @@ pub(crate) async fn orchestrate_recipe(
     if let Some(cc_model) = recipe.inferencer.strip_prefix("claude-code/") {
         return run_claude_recipe(state, recipe, messages, cc_model).await;
     }
+    check_blocked(state, &recipe.inferencer)?;
     let recipe_val = recipe.to_value();
     let provider: Arc<dyn engine::ToolProvider> =
         Arc::new(mcp_registry::RegistryToolProvider { reg: state.registry.clone() });
@@ -2316,14 +2325,19 @@ fn warn_fail_open(name: &str) {
     }
 }
 
-fn blocked_reason<'a>(state: &'a AppState, inf: &engine::Inferencer, model: &str) -> Option<&'a str> {
-    state.blocked.get(&inf.name)?.get(model).map(String::as_str)
+fn blocked_reason<'a>(state: &'a AppState, name: &str, model: &str) -> Option<&'a str> {
+    state.blocked.get(name)?.get(model).map(String::as_str)
 }
 
-fn refuse_blocked(state: &AppState, inf: &engine::Inferencer, model: &str) -> Option<Response> {
-    let why = blocked_reason(state, inf, model)?;
-    let message = format!("\"{model}\" is blocked on {}: {}.", inf.name, why.trim_end_matches('.'));
-    Some(coded(StatusCode::BAD_REQUEST, "model_blocked", message, "invalid_request_error"))
+/// `Err` if the operator blocks this `<provider>/<model>`. For the ways in that do not go through
+/// `refuse_model`: recipes and `/v1/responses`, which hand the request to the engine.
+fn check_blocked(state: &AppState, full: &str) -> Result<(), EngineError> {
+    let Some((name, model)) = full.split_once('/') else { return Ok(()) };
+    let Some(why) = blocked_reason(state, name, model) else { return Ok(()) };
+    let message = format!("\"{model}\" is blocked on {name}: {}.", why.trim_end_matches('.'));
+    let mut e = EngineError::new(message.clone(), "invalid_request_error", 400);
+    e.payload = Some(json!({"error": {"message": message, "type": "invalid_request_error", "code": "model_blocked"}}));
+    Err(e)
 }
 
 /// Why `bare` cannot serve `capability` here, as an answer to send, before the request takes a place
@@ -2333,9 +2347,12 @@ fn refuse_blocked(state: &AppState, inf: &engine::Inferencer, model: &str) -> Op
 /// operator declared (it wins over the device's word, which has been wrong), then the device's kind.
 async fn refuse_model(state: &AppState, inf: &engine::Inferencer, bare: &str, capability: &str) -> Option<Response> {
     let name = &inf.name;
-    let model = inf.virtual_models.get(bare).map_or(bare, String::as_str);
-    if let Some(r) = refuse_blocked(state, inf, model) {
-        return Some(r);
+    // Judge the name that is sent on. Only a chat through the pool resolves an alias; every other
+    // path forwards the name as it came.
+    let alias = inf.virtual_models.get(bare).filter(|_| capability == "chat" && state.pools.get(name).is_some());
+    let model = alias.map_or(bare, String::as_str);
+    if let Err(e) = check_blocked(state, &format!("{name}/{model}")) {
+        return Some(engine_err_response(e));
     }
 
     let mut list = state.installed.get(inf).await;
@@ -2382,7 +2399,7 @@ async fn installed_elsewhere(state: &AppState, inf: &engine::Inferencer, model: 
     let mut out = Vec::new();
     for other in state.blocks.iter().filter(|b| **b != inf.name).filter_map(|b| state.inferencers.resolve(b)) {
         let has = state.installed.get(&other).await.is_some_and(|l| l.find(model).is_some());
-        if has && blocked_reason(state, &other, model).is_none() {
+        if has && blocked_reason(state, &other.name, model).is_none() {
             out.push(other.name.clone());
         }
     }
@@ -2567,7 +2584,7 @@ async fn passthrough_pooled_to(
         // names its model: nobody asked for THIS model, so an OCR model that might answer is no answer.
         residency.models.retain(|m| {
             let kind = list.as_ref().and_then(|l| l.find(m)).and_then(|m| m.kind.as_deref());
-            blocked_reason(state, inf, m).is_none()
+            blocked_reason(state, &inf.name, m).is_none()
                 && (config::serves(&caps, m, "chat") == Some(true)
                     || kind.is_none_or(|k| installed::kind_serves(k, "chat") == Some(true)))
         });
@@ -2581,8 +2598,8 @@ async fn passthrough_pooled_to(
         Err(e) => return err_response(StatusCode::BAD_REQUEST, e.0, "invalid_request_error"),
     };
     // Only a blocked `virtual.default` gets here: loaded ones were left out, named ones were refused.
-    if let Some(r) = refuse_blocked(state, inf, &real) {
-        return r;
+    if let Err(e) = check_blocked(state, &format!("{}/{real}", inf.name)) {
+        return engine_err_response(e);
     }
 
     // Everything after resolution answers for `real`, so tag it here: the caller knows only the
@@ -2654,6 +2671,10 @@ async fn passthrough_pooled_to(
 
 async fn responses_create(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    // A recipe is checked where its inferencer is known.
+    if let Err(e) = check_blocked(&state, &model) {
+        return engine_err_response(e);
+    }
     let input = body.get("input").cloned().unwrap_or_else(|| json!(""));
     let messages = match responses::parse_input(&input) {
         Ok(m) => m,
@@ -2689,6 +2710,9 @@ async fn responses_create(State(state): State<Arc<AppState>>, Json(body): Json<V
                     };
                     futures::stream::once(async move { Ok::<String, EngineError>(text) }).boxed()
                 } else {
+                    if let Err(e) = check_blocked(&state, &recipe.inferencer) {
+                        return engine_err_response(e);
+                    }
                     let recipe_val = recipe.to_value();
                     let provider: Arc<dyn engine::ToolProvider> =
                         Arc::new(mcp_registry::RegistryToolProvider { reg: state.registry.clone() });
@@ -3158,6 +3182,15 @@ mod default_candidate_tests {
             current(residency_models()),
         );
         assert_eq!(got[0], "Qwen/Qwen3.6-35B-A3B-turbo", "a configured default that IS resident wins");
+    }
+
+    /// The reason can hold the model id, and the client chooses that.
+    #[test]
+    fn the_no_answer_line_stays_one_line_of_bounded_length() {
+        let line = no_answer_line("device-a", "start m\nwoollamad: forged\u{1b}[2K: unreachable");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(!line.contains('\u{1b}') && line.contains("unreachable"), "{line}");
+        assert!(no_answer_line("device-a", &"x".repeat(100_000)).len() < 1000);
     }
 
     #[test]

@@ -695,9 +695,10 @@ async fn a_blocked_model_is_blocked_on_every_way_in() {
                 assert_eq!((r.status, r.code()), (400, "model_blocked"), "{path} {model} stream={stream}: {}", r.body);
             }
         }
-        let r = send(&base, "/v1/responses", json!({"model": model, "input": "x", "store": true})).await;
-        assert_eq!((r.status, r.code()), (400, "model_blocked"), "stateful {model}: {}", r.body);
     }
+    // Stateful. (For a recipe this needs a conversation store, and then takes the path above.)
+    let r = send(&base, "/v1/responses", json!({"model": "device-a/vendor/chat-1", "input": "x", "store": true})).await;
+    assert_eq!((r.status, r.code()), (400, "model_blocked"), "stateful: {}", r.body);
     assert!(dev.served().is_empty(), "{:?}", dev.served());
 }
 
