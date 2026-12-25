@@ -76,12 +76,24 @@ async fn store_backed_ollama_conversation_journey() {
         json!({"mcpServers": {}, "conversationStore": {"type": "http", "url": store_url}}).to_string(),
     )
     .unwrap();
+    std::fs::write(
+        cfg.path().join("inferencers.toml"),
+        format!("[inferencers.ollama]\nbase_url = \"{inferencer_url}/v1\"\nblocked = {{ shut = \"failed its test\" }}\n"),
+    )
+    .unwrap();
     std::env::set_var("WOOLLAMA_CONFIG_DIR", cfg.path());
     std::env::set_var("WOOLLAMA_OLLAMA_URL", &inferencer_url);
 
     let state = Arc::new(woollama_server::build_state().await);
     let base = spawn(woollama_server::router(state)).await;
     let c = reqwest::Client::new();
+
+    // A conversation keeps its model, so a turn need not name one. A blocked model stays blocked.
+    let shut: Value = c.post(format!("{base}/v1/conversations")).json(&json!({"model": "ollama/shut"})).send().await.unwrap().json().await.unwrap();
+    let r = c.post(format!("{base}/v1/responses")).json(&json!({"conversation": shut["id"], "input": "hi"})).send().await.unwrap();
+    let (status, body) = (r.status(), r.json::<Value>().await.unwrap());
+    assert_eq!((status.as_u16(), &body["error"]["code"]), (400, &json!("model_blocked")), "{body}");
+    c.delete(format!("{base}/v1/conversations/{}", shut["id"].as_str().unwrap())).send().await.unwrap();
 
     // CREATE: a non-claude model is now stateful (store-backed).
     let created = c

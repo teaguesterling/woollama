@@ -33,6 +33,10 @@ struct Inner {
     max_in_flight: u32,
     list_reads: u32,
     list_fails: bool,
+    /// The list endpoint accepts a connection and does not answer.
+    list_mute: bool,
+    /// `running` is refused, as a device does after its key changed.
+    running_fails: bool,
     /// `start` is accepted, and the model never becomes `running`.
     start_hangs: bool,
     /// `start` is refused with a 500.
@@ -70,6 +74,9 @@ async fn models_get(State(st): State<Shared>, Path(rest): Path<String>) -> Respo
     if rest != "running" {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if i.running_fails {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let ids: Vec<&String> = i.running.iter().collect();
     let mut detail: Vec<Value> = ids.iter().map(|id| json!({"model_id": id, "status": "running"})).collect();
     detail.extend(i.started.iter().filter(|id| !i.running.contains(*id)).map(|id| json!({"model_id": id, "status": "loading"})));
@@ -77,6 +84,9 @@ async fn models_get(State(st): State<Shared>, Path(rest): Path<String>) -> Respo
 }
 
 async fn models_list(State(st): State<Shared>) -> Response {
+    if st.lock().unwrap().list_mute {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
     let mut i = st.lock().unwrap();
     i.list_reads += 1;
     if i.list_fails {
@@ -424,17 +434,65 @@ async fn a_device_that_stops_answering_shows_its_last_list_and_says_so() {
 }
 
 #[tokio::test]
-async fn a_device_that_never_answered_is_asked_once_and_not_by_every_request() {
+async fn a_device_that_fails_is_asked_once_and_not_by_every_request() {
     let dev = device(&[CHAT], &["vendor/chat-1"]).await;
     dev.with(|i| i.list_fails = true);
     let base = two_blocks(&dev).await;
     for _ in 0..10 {
         let r = fetch(&base, "/device-a/v1/models").await;
-        assert_eq!((r.status, r.code()), (502, "device_unreachable"), "{}", r.body);
-        assert_eq!(r.message(), "device-a did not answer.");
+        // It did answer, so nobody is sent to look at the network.
+        assert_eq!((r.status, r.code()), (502, "device_error"), "{}", r.body);
+        assert!(r.message().contains("500"), "{}", r.message());
     }
     // Each request would otherwise wait out the timeout of a device that is switched off.
     assert_eq!(dev.with(|i| i.list_reads), 1);
+}
+
+#[tokio::test]
+async fn a_device_that_hangs_does_not_hold_up_its_model_list() {
+    // One router reads the list again each time; the other still holds a list that is good.
+    for ttl in ["0", "60000"] {
+        let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+        let base = router_env(&block("device-a", &dev, DEFAULT), &[("WOOLLAMA_INSTALLED_TTL_MS", ttl)]).await;
+        assert_eq!(entry(&fetch(&base, "/device-a/v1/models").await, "vendor/chat-1")["loaded"], true);
+        dev.with(|i| (i.mute, i.list_mute) = (true, true));
+        for _ in 0..2 {
+            let started = Instant::now();
+            let r = fetch(&base, "/device-a/v1/models").await;
+            assert!(started.elapsed() < Duration::from_secs(4), "ttl {ttl}: took {:?}", started.elapsed());
+            assert_eq!((r.status, ids(&r)), (200, vec!["default", "vendor/chat-1"]));
+            assert!(entry(&r, "vendor/chat-1").get("loaded").is_none(), "nobody could look: {}", r.body);
+            assert_eq!(r.headers.contains_key("x-woollama-stale"), ttl == "0");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_model_list_and_the_status_say_what_is_wrong() {
+    // The device refuses us, as it does when its key has changed.
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    dev.with(|i| (i.list_fails, i.running_fails) = (true, true));
+    let no_key = block("no-key", &dev, "api_key_env = \"WOOLLAMA_TEST_KEY_NOT_SET\"");
+    let base = router_with(&(block("device-a", &dev, "") + &no_key)).await;
+    let r = fetch(&base, "/device-a/v1/status").await;
+    assert_eq!((&r.body["reachable"], &r.body["loaded"]), (&json!(true), &Value::Null), "{}", r.body);
+    assert!(r.body["error"].as_str().unwrap_or("").contains("401"), "{}", r.body);
+
+    // Our own setup is wrong, and no request was sent.
+    let r = fetch(&base, "/no-key/v1/models").await;
+    assert_eq!((r.status, r.code()), (502, "device_error"), "{}", r.body);
+    assert!(r.message().contains("WOOLLAMA_TEST_KEY_NOT_SET"), "{}", r.message());
+    let r = fetch(&base, "/no-key/v1/status").await;
+    assert_eq!(r.body["reachable"], Value::Null, "nobody asked the device: {}", r.body);
+
+    // The device is silent.
+    let mute = device(&[CHAT], &[]).await;
+    mute.with(|i| i.list_mute = true);
+    let base = router_with(&block("device-a", &mute, "")).await;
+    let started = Instant::now();
+    let r = fetch(&base, "/device-a/v1/models").await;
+    assert_eq!((r.status, r.code(), r.message()), (502, "device_unreachable", "device-a did not answer."));
+    assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
 }
 
 // --- why a model cannot be used ------------------------------------------------
