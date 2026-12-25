@@ -536,7 +536,7 @@ load_timeout = 0.05
         assert!(inner.started.contains(&"model-b".to_string()));
     }
 
-    // 3) load_timeout=0.05: a model that never finishes starting fails with 502 device error.
+    // 3) load_timeout=0.05: a model that is still starting is a reason to come back, so 503.
     dev.inner.lock().unwrap().never_finish_start = true;
     let r = client
         .post(format!("{base}/v1/messages"))
@@ -544,7 +544,8 @@ load_timeout = 0.05
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 502);
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.headers()["retry-after"], "30");
 }
 
 #[tokio::test]

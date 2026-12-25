@@ -35,6 +35,10 @@ struct Inner {
     list_fails: bool,
     /// `start` is accepted, and the model never becomes `running`.
     start_hangs: bool,
+    /// `start` is refused with a 500.
+    start_fails: bool,
+    /// The model service accepts a connection and does not answer.
+    mute: bool,
     hold: Duration,
 }
 
@@ -59,12 +63,16 @@ impl Device {
 type Shared = Arc<Mutex<Inner>>;
 
 async fn models_get(State(st): State<Shared>, Path(rest): Path<String>) -> Response {
+    if st.lock().unwrap().mute {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    }
     let i = st.lock().unwrap();
     if rest != "running" {
         return StatusCode::NOT_FOUND.into_response();
     }
     let ids: Vec<&String> = i.running.iter().collect();
-    let detail: Vec<Value> = ids.iter().map(|id| json!({"model_id": id, "status": "running"})).collect();
+    let mut detail: Vec<Value> = ids.iter().map(|id| json!({"model_id": id, "status": "running"})).collect();
+    detail.extend(i.started.iter().filter(|id| !i.running.contains(*id)).map(|id| json!({"model_id": id, "status": "loading"})));
     Json(json!({"running": ids, "instances": {"running": detail}})).into_response()
 }
 
@@ -88,6 +96,9 @@ async fn models_list(State(st): State<Shared>) -> Response {
 async fn models_post(State(st): State<Shared>, Path(rest): Path<String>) -> Response {
     let mut i = st.lock().unwrap();
     if let Some(id) = rest.strip_suffix("/start") {
+        if i.start_fails {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "npu says no").into_response();
+        }
         i.started.push(id.to_string());
         if !i.start_hangs {
             i.running.insert(id.to_string());
@@ -544,5 +555,124 @@ async fn a_blocked_favourite_is_an_error_and_is_never_loaded() {
     let r = send(&base, "/device-a/v1/chat/completions", ask("default")).await;
     assert_eq!((r.status, r.code()), (400, "model_blocked"), "{}", r.body);
     assert!(r.message().ends_with(": too slow."), "{}", r.message());
+    assert!(dev.with(|i| i.started.is_empty()));
+}
+
+// --- waiting, and what the device is doing -------------------------------------
+
+/// Wait until the device has `n` requests in work.
+async fn until_running(dev: &Device, n: u32) {
+    for _ in 0..200 {
+        if dev.with(|i| i.in_flight) == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never saw {n} requests on the device");
+}
+
+/// Wait until `status` says that `n` requests wait.
+async fn until_waiting(base: &str, n: u64) -> Value {
+    for _ in 0..200 {
+        let r = fetch(base, "/device-a/v1/status").await;
+        if r.body["waiting"] == n {
+            return r.body;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never saw {n} waiting");
+}
+
+fn retry_after(r: &Reply) -> &str {
+    r.headers.get("retry-after").map_or("-", |v| v.to_str().unwrap())
+}
+
+#[tokio::test]
+async fn a_busy_device_says_what_it_is_doing_and_when_to_come_back() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    dev.with(|i| i.hold = Duration::from_millis(1500));
+    let base = router_with(&block("device-a", &dev, "parallel = 1\nqueue_max = 1")).await;
+    let one = || {
+        let base = base.clone();
+        tokio::spawn(async move { send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-1")).await.status })
+    };
+    let first = one();
+    until_running(&dev, 1).await;
+    let second = one();
+    let status = until_waiting(&base, 1).await;
+    assert_eq!(
+        status,
+        json!({"name": "device-a", "reachable": true, "loaded": ["vendor/chat-1"], "loading": [], "running": 1, "waiting": 1})
+    );
+
+    let r = send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-1")).await;
+    assert_eq!((r.status, r.code(), retry_after(&r)), (503, "device_busy", "5"), "{}", r.body);
+    assert_eq!(r.message(), "device-a is busy: 1 request runs, 1 waits. Try again in 5 s.");
+    assert_eq!((first.await.unwrap(), second.await.unwrap()), (200, 200));
+}
+
+#[tokio::test]
+async fn a_model_that_still_loads_says_so() {
+    let dev = device(&[CHAT, EMBED], &[]).await;
+    dev.with(|i| i.start_hangs = true);
+    let base = router_with(&block("device-a", &dev, "load_timeout = 0.3\npoll_interval = 0.05")).await;
+    let embed = json!({"model": "vendor/embed-1", "input": "x"});
+    for (path, model, body) in [("chat/completions", "vendor/chat-1", ask("vendor/chat-1")), ("embeddings", "vendor/embed-1", embed)] {
+        let r = send(&base, &format!("/device-a/v1/{path}"), body).await;
+        assert_eq!((r.status, r.code(), retry_after(&r)), (503, "model_loading", "30"), "{}", r.body);
+        assert_eq!(r.message(), format!("\"{model}\" is still loading on device-a after 0.3 s. Try again in 30 s."));
+    }
+    let before = dev.with(|i| i.started.len());
+    let r = fetch(&base, "/device-a/v1/status").await;
+    assert_eq!((&r.body["loaded"], &r.body["loading"]), (&json!([]), &json!(["vendor/chat-1", "vendor/embed-1"])));
+    assert_eq!(dev.with(|i| i.started.len()), before, "status must never load a model");
+}
+
+#[tokio::test]
+async fn a_device_that_fails_is_told_from_one_that_does_not_answer() {
+    let dev = device(&[CHAT], &[]).await;
+    dev.with(|i| i.start_fails = true);
+    let base = two_blocks(&dev).await;
+    let r = send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-1")).await;
+    assert_eq!((r.status, r.code()), (502, "device_error"), "{}", r.body);
+    assert!(r.message().contains("npu says no"), "the device's own words help: {}", r.message());
+
+    // Nothing listens on the management port, or on the port that answers requests.
+    let up = device(&[CHAT], &["vendor/chat-1"]).await;
+    let dead = "http://127.0.0.1:1";
+    let base = router_with(&format!(
+        "[inferencers.device-a]\nbase_url = \"{dead}/v1\"\nmanagement_url = \"{dead}\"\n\
+         [inferencers.half]\nbase_url = \"{dead}/v1\"\nmanagement_url = \"{}\"\n",
+        up.url
+    ))
+    .await;
+    for name in ["device-a", "half"] {
+        for stream in [false, true] {
+            let mut body = ask("vendor/chat-1");
+            body["stream"] = json!(stream);
+            let started = Instant::now();
+            let r = send(&base, &format!("/{name}/v1/chat/completions"), body).await;
+            assert_eq!((r.status, r.code()), (502, "device_unreachable"), "{name}: {}", r.body);
+            assert_eq!(r.message(), format!("{name} did not answer."));
+            assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        }
+    }
+}
+
+#[tokio::test]
+async fn status_answers_in_a_second_whatever_the_device_does() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    let base = two_blocks(&dev).await;
+    dev.with(|i| i.mute = true);
+    let started = Instant::now();
+    let r = fetch(&base, "/device-a/v1/status").await;
+    assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+    // null, not []: nobody could look.
+    assert_eq!(
+        (r.status, r.body),
+        (200, json!({"name": "device-a", "reachable": false, "loaded": null, "loading": null, "running": 0, "waiting": 0}))
+    );
+    let r = fetch(&base, "/plain/v1/status").await;
+    assert_eq!((r.status, r.body), (200, json!({"name": "plain", "reachable": true})));
     assert!(dev.with(|i| i.started.is_empty()));
 }
