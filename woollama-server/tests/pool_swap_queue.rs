@@ -226,7 +226,7 @@ async fn the_wait_is_bounded_by_queue_timeout() {
     match gate.enter("B").await {
         Err(PoolError::Backpressure(_)) => {}
         Ok(_) => panic!("expected Backpressure once the wait exceeded queue_timeout"),
-        Err(PoolError::Device(msg)) => panic!("expected Backpressure, got Device({msg})"),
+        Err(e @ (PoolError::Device(_) | PoolError::Unreachable(_) | PoolError::LoadTimeout { .. })) => panic!("expected Backpressure, got {e:?}"),
         // `Gate::enter` must convert this internally; leaking it would 503 with no
         // Retry-After budget and hide a missed conversion (#39).
         Err(PoolError::SwapBlocked) => panic!("SwapBlocked escaped Gate::enter"),

@@ -38,7 +38,9 @@ pub mod binding;
 mod claude_code;
 mod config;
 mod conversations;
+mod device_addr;
 mod fabric;
+mod installed;
 mod managed_agents;
 mod mcp_registry;
 mod mcp_surface;
@@ -83,6 +85,13 @@ pub fn fatal_config_error() -> Option<String> {
         return Some(e);
     }
     if let Err(e) = config::load_capabilities() {
+        return Some(e);
+    }
+    if let Err(e) = config::load_blocked() {
+        return Some(e);
+    }
+    // A block with a name woollama uses itself would have an address that never answers.
+    if let Err(e) = config::load_blocks() {
         return Some(e);
     }
     if let Err(e) = engine::Registry::from_config() {
@@ -160,6 +169,19 @@ pub fn check_config() -> i32 {
         Ok(_) => println!("inferencers.toml: OK"),
     }
 
+    if let Err(e) = config::load_blocked() {
+        eprintln!("error: {e}");
+        errors += 1;
+    }
+
+    match config::load_blocks() {
+        Err(e) => {
+            eprintln!("error: {e}");
+            errors += 1;
+        }
+        Ok(b) => println!("addresses: {}", b.iter().map(|n| format!("/{n}/v1")).collect::<Vec<_>>().join(", ")),
+    }
+
     if errors == 0 {
         println!("config OK");
         0
@@ -175,6 +197,12 @@ pub struct AppState {
     pub recipes: HashMap<String, config::Recipe>,
     pub registry: Arc<mcp_registry::McpRegistry>,
     pub inferencers: engine::Registry,
+    /// The inferencers somebody wrote in `inferencers.toml`, sorted: each has an address, `/<name>/v1`.
+    pub blocks: Vec<String>,
+    /// Models the operator refuses, by inferencer, each with the reason.
+    pub blocked: HashMap<String, config::Blocked>,
+    /// What each device has installed.
+    pub installed: installed::InstalledCache,
     /// One `(DeviceModelManager, Gate)` pair per management-capable inferencer
     /// (declares a `management_url`), built from `inferencers` at startup. Consulted
     /// by the chat passthrough to take the pooled (load-on-demand + queued) path.
@@ -230,6 +258,14 @@ pub async fn build_state() -> AppState {
     let capabilities = config::load_capabilities().unwrap_or_else(|e| {
         eprintln!("woollamad: capabilities load error: {e}");
         HashMap::new()
+    });
+    let blocked = config::load_blocked().unwrap_or_else(|e| {
+        eprintln!("woollamad: blocked models load error: {e}");
+        HashMap::new()
+    });
+    let blocks = config::load_blocks().unwrap_or_else(|e| {
+        eprintln!("woollamad: no device addresses: {e}");
+        Vec::new()
     });
     let anthropic_base_urls = config::load_anthropic_base_urls().unwrap_or_else(|e| {
         eprintln!("woollamad: anthropic_base_urls load error: {e}");
@@ -304,6 +340,9 @@ pub async fn build_state() -> AppState {
         recipes,
         registry,
         inferencers,
+        blocks,
+        blocked,
+        installed: installed::InstalledCache::from_env(),
         pools,
         mcp_specs: specs,
         capabilities,
@@ -427,17 +466,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/tiiny/", get(tiiny::page))
         .route("/tiiny/api/devices", get(tiiny::devices_api))
         .route("/tiiny/api/devices/{name}/models", get(tiiny::models_api))
-        .route("/tiiny/api/devices/{name}/fit", get(tiiny::fit_api));
+        .route("/tiiny/api/devices/{name}/fit", get(tiiny::fit_api))
+        .merge(device_addr::routes());
     // Mount a transparent reverse-proxy at `/{id}/*` for each backend that offers one — the id
     // comes from `backend.id()`, so no backend name is hardcoded here. Reserved prefixes are
     // skipped so a backend can't shadow woollama's own surface.
-    const RESERVED: &[&str] = &["v1", "w1", "mcp", "tiiny"];
     for b in &state.pattern_backends {
         let id = b.id();
         if !b.proxies() {
             continue;
         }
-        if RESERVED.contains(&id) {
+        if config::RESERVED_NAMES.contains(&id) {
             eprintln!("woollamad: backend '{id}' proxy NOT mounted — reserved path prefix");
             continue;
         }
@@ -474,18 +513,51 @@ fn err_response(status: StatusCode, message: impl Into<String>, kind: &str) -> R
     (status, Json(json!({"error": {"message": message.into(), "type": kind}}))).into_response()
 }
 
-/// 503 + `Retry-After: <secs>` for a `pool::PoolError::Backpressure` — the one error
-/// shape `err_response`/`engine_err_response` can't produce (they have no way to set
-/// a header). Mirrors Python's `resp.headers["Retry-After"] = str(int(e.retry_after))`.
-fn backpressure_response(retry_after_secs: f64) -> Response {
-    Response::builder()
-        .status(StatusCode::SERVICE_UNAVAILABLE)
-        .header("retry-after", (retry_after_secs as u64).to_string())
-        .header("content-type", "application/json")
-        .body(Body::from(
-            json!({"error": {"message": "model busy; retry shortly", "type": "server_error"}}).to_string(),
-        ))
-        .unwrap_or_else(|_| err_response(StatusCode::SERVICE_UNAVAILABLE, "model busy; retry shortly", "server_error"))
+/// An error with a stable `code` that a program can test. The message is for a person: it says what
+/// to do next.
+pub(crate) fn coded(status: StatusCode, code: &str, message: impl Into<String>, kind: &str) -> Response {
+    (status, Json(json!({"error": {"message": message.into(), "type": kind, "code": code}}))).into_response()
+}
+
+fn unreachable_response(name: &str) -> Response {
+    coded(StatusCode::BAD_GATEWAY, "device_unreachable", format!("{name} did not answer."), "server_error")
+}
+
+fn no_answer_line(name: &str, why: &str) -> String {
+    let why: String = why.chars().take(400).collect();
+    format!("woollamad: '{name}' did not answer: {why:?}")
+}
+
+/// The one answer for each way a device can fail to take a request.
+///
+/// 503 means "come back": it carries `Retry-After`, and the message counts what is ahead of the
+/// caller. 502 means that coming back will not help until somebody looks at the device.
+fn pool_err(name: &str, manager: &pool::DeviceModelManager, e: pool::PoolError) -> Response {
+    let later = |code, message: String, secs: u64| {
+        let mut r = coded(StatusCode::SERVICE_UNAVAILABLE, code, format!("{message} Try again in {secs} s."), "server_error");
+        r.headers_mut().insert(axum::http::header::RETRY_AFTER, secs.into());
+        r
+    };
+    let busy = |secs: f64| {
+        let (run, wait) = manager.counts();
+        let runs = if run == 1 { "1 request runs".to_string() } else { format!("{run} requests run") };
+        let waits = if wait == 1 { "1 waits".to_string() } else { format!("{wait} wait") };
+        later("device_busy", format!("{name} is busy: {runs}, {waits}."), secs as u64)
+    };
+    match e {
+        pool::PoolError::Backpressure(secs) => busy(secs),
+        // `Gate::enter` turns this into `Backpressure` once the queue timeout is spent, so it should
+        // not get here. If that is ever missed, "busy" is still the truth: capacity is full.
+        pool::PoolError::SwapBlocked => busy(manager.retry_after()),
+        pool::PoolError::LoadTimeout { model, secs } => {
+            later("model_loading", format!("\"{model}\" is still loading on {name} after {secs} s."), 30)
+        }
+        pool::PoolError::Unreachable(why) => {
+            eprintln!("{}", no_answer_line(name, &why));
+            unreachable_response(name)
+        }
+        pool::PoolError::Device(msg) => coded(StatusCode::BAD_GATEWAY, "device_error", format!("{name}: device error: {msg}"), "server_error"),
+    }
 }
 
 fn engine_err_response(e: EngineError) -> Response {
@@ -503,7 +575,7 @@ fn engine_err_response(e: EngineError) -> Response {
 /// Returns the small `ForwardFailure` rather than a built `Response`: an `Err` carrying a whole
 /// `axum::Response` is over clippy's `result_large_err` threshold, and that cost is paid on the
 /// success path too, since a `Result` is as large as its largest variant. Callers that just want
-/// to relay the failure call `.into_response()`; the pooled path asks `model_may_be_gone()` first.
+/// to relay the failure call `.into_response(name)`; the pooled path asks `model_may_be_gone()` first.
 async fn forward_post(
     url: String,
     body: &Value,
@@ -520,6 +592,12 @@ async fn forward_post(
 /// that clippy's `result_large_err` rejects it. Carrying the message and building the response on
 /// demand keeps the error small and says what happened.
 enum ForwardFailure {
+    /// Nothing accepted the connection. As `ConnectionFailed` for the pool; for the caller it is
+    /// plainer: there is nobody there.
+    Refused(String),
+    /// The connection never opened in the time we give it. The caller reads the same as for
+    /// `Refused`. The pool does not: a slow network says nothing about the model.
+    NeverOpened(String),
     /// The connection did not work — reset, refused, closed mid-response. This is what a model
     /// instance being torn down looks like from here, so the pool must stop believing it is
     /// resident (#48).
@@ -532,14 +610,25 @@ enum ForwardFailure {
 
 impl ForwardFailure {
     fn model_may_be_gone(&self) -> bool {
-        matches!(self, ForwardFailure::ConnectionFailed(_))
+        matches!(self, ForwardFailure::ConnectionFailed(_) | ForwardFailure::Refused(_))
     }
 
-    fn into_response(self) -> Response {
-        let msg = match self {
-            ForwardFailure::ConnectionFailed(m) | ForwardFailure::Inconclusive(m) => m,
-        };
-        err_response(StatusCode::BAD_GATEWAY, msg, "server_error")
+    fn into_response(self, inf: &engine::Inferencer) -> Response {
+        let name = &inf.name;
+        match self {
+            ForwardFailure::Refused(why) | ForwardFailure::NeverOpened(why) => {
+                eprintln!("{}", no_answer_line(name, &why));
+                // A device on the operator's own network is on or off. Elsewhere it may be DNS, TLS
+                // or a proxy, and the caller may not see our log.
+                if tiiny::is_device(inf) {
+                    return unreachable_response(name);
+                }
+                coded(StatusCode::BAD_GATEWAY, "device_unreachable", format!("{name} did not answer: {why}."), "server_error")
+            }
+            ForwardFailure::ConnectionFailed(m) | ForwardFailure::Inconclusive(m) => {
+                coded(StatusCode::BAD_GATEWAY, "device_error", m, "server_error")
+            }
+        }
     }
 }
 
@@ -586,6 +675,15 @@ async fn forward_post_stream(
     send_classified(client, url, body, headers, &limit).await
 }
 
+/// The innermost reason. The outer ones only say "error sending request", with the URL.
+fn root_cause(e: &dyn std::error::Error) -> String {
+    let mut e = e;
+    while let Some(inner) = e.source() {
+        e = inner;
+    }
+    e.to_string()
+}
+
 /// `limit` names the timeout this client enforces, for the message a timeout produces. Without
 /// it the client sees reqwest's "error sending request for url (...)", which reads like a backend
 /// failure, and retries the same long request into the same wall.
@@ -607,10 +705,14 @@ async fn send_classified(
         }
     }
     rb.send().await.map_err(|e| {
-        if e.is_timeout() {
+        if e.is_timeout() && e.is_connect() {
+            ForwardFailure::NeverOpened(format!("no connection within woollama's {limit}"))
+        } else if e.is_timeout() {
             ForwardFailure::Inconclusive(format!(
                 "woollama: no answer from {url} within woollama's {limit}; the backend may still be working"
             ))
+        } else if e.is_connect() {
+            ForwardFailure::Refused(root_cause(&e))
         } else {
             ForwardFailure::ConnectionFailed(e.to_string())
         }
@@ -1102,7 +1204,7 @@ async fn native_stream(
     let req = ollama_native::to_native_request(fwd);
     let resp = match forward_post_stream(url, &req, headers).await {
         Ok(r) => r,
-        Err(e) => return e.into_response(),
+        Err(e) => return e.into_response(inf),
     };
     if !resp.status().is_success() {
         return relay_json(resp).await;
@@ -1169,6 +1271,9 @@ async fn orchestrate_stream(
             yield Ok(Bytes::from("data: [DONE]\n\n"));
         });
         return sse_response(body);
+    }
+    if let Err(e) = check_blocked(&state, &recipe.inferencer) {
+        return engine_err_response(e);
     }
     let recipe_val = recipe.to_value();
     let provider: Arc<dyn engine::ToolProvider> =
@@ -1347,6 +1452,7 @@ pub(crate) async fn orchestrate_recipe(
     if let Some(cc_model) = recipe.inferencer.strip_prefix("claude-code/") {
         return run_claude_recipe(state, recipe, messages, cc_model).await;
     }
+    check_blocked(state, &recipe.inferencer)?;
     let recipe_val = recipe.to_value();
     let provider: Arc<dyn engine::ToolProvider> =
         Arc::new(mcp_registry::RegistryToolProvider { reg: state.registry.clone() });
@@ -1376,6 +1482,12 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
                 ids.extend(found);
             }
         }
+        // No list in the config: the device itself says what it has.
+        if inf.models.is_empty() {
+            if let Ok(list) = state.installed.get(&inf).await {
+                ids.extend(list.models.into_iter().map(|m| m.id));
+            }
+        }
         let caps = state.capabilities.get(&inf.name).cloned().unwrap_or_default();
         // What is RESIDENT right now, for a management-capable inferencer. `/v1/models` is
         // otherwise a catalogue rather than a readiness signal: it lists a model the backend is
@@ -1387,15 +1499,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         // uses — so listing models does not add a device round trip per request. An inferencer
         // with no pool contributes nothing here and its entries carry no `loaded` field at all,
         // because "unknown" must not be reported as "no".
-        let residency: Option<std::collections::HashSet<String>> = match state.pools.get(&inf.name) {
-            Some((manager, _)) => {
-                let r = manager.residency().await;
-                // A failed read means we could not see, NOT that nothing is loaded — saying "no"
-                // there would be the same conflation `Residency::current` exists to prevent.
-                r.current.then(|| r.models.into_iter().collect())
-            }
-            None => None,
-        };
+        let residency = loaded_now(&state, &inf.name).await;
         for id in ids {
             if seen.insert(id.clone()) {
                 let mut entry =
@@ -1465,6 +1569,108 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         }
     }
     Json(json!({"object": "list", "data": data}))
+}
+
+/// What is loaded right now. `None`: no pool, or the device did not answer. A failed read means we
+/// could not see, NOT that nothing is loaded — saying "no" there would be the same conflation
+/// `Residency::current` exists to prevent.
+async fn loaded_now(state: &AppState, name: &str) -> Option<std::collections::HashSet<String>> {
+    // `loaded` is an extra in a list. A device that hangs may not hold up the list for it.
+    const PATIENCE: Duration = Duration::from_secs(2);
+    let (manager, _) = state.pools.get(name)?;
+    let r = tokio::time::timeout(PATIENCE, manager.residency()).await.ok()?;
+    r.current.then(|| r.models.into_iter().collect())
+}
+
+/// `GET /<name>/v1/models`: what this one place can serve, under the ids it uses itself. A device is
+/// asked what it has installed; for any other inferencer it is what `/v1/models` shows for it.
+async fn block_models(state: &AppState, inf: &engine::Inferencer) -> Response {
+    let name = &inf.name;
+    let (models, current) = if tiiny::is_device(inf) {
+        match state.installed.get(inf).await {
+            Ok(list) => (list.models, list.current),
+            Err(f) if f.answered == Some(false) => return unreachable_response(name),
+            Err(f) => {
+                let m = format!("{name}: could not read its models: {f}");
+                return coded(StatusCode::BAD_GATEWAY, "device_error", m, "server_error");
+            }
+        }
+    } else {
+        let mut ids = inf.models.clone();
+        if inf.discover {
+            match discover_models(inf).await {
+                Ok(found) => ids.extend(found),
+                Err(()) if ids.is_empty() => return unreachable_response(name),
+                Err(()) => {}
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        (ids.into_iter().map(|id| installed::Model { id, kind: None }).collect(), true)
+    };
+    let loaded = if current { loaded_now(state, name).await } else { None };
+    let base = |id: &str| json!({"id": id, "object": "model", "owned_by": name});
+    let mut data: Vec<Value> = inf.virtual_models.keys().map(|k| base(k)).collect();
+    for m in models.iter().filter(|m| !inf.virtual_models.contains_key(&m.id)) {
+        let mut e = base(&m.id);
+        if let Some(k) = &m.kind {
+            e["kind"] = json!(k);
+        }
+        if let Some(l) = &loaded {
+            e["loaded"] = json!(l.contains(&m.id));
+        }
+        data.push(e);
+    }
+    let mut resp = Json(json!({"object": "list", "data": data})).into_response();
+    if !current {
+        resp.headers_mut().insert("x-woollama-stale", axum::http::HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+/// `GET /<name>/v1/status`: what this place is doing. It asks past the queue, answers within a second
+/// and never loads a model. `null` means that nobody could look, which is not the same as "nothing".
+async fn block_status(state: &AppState, inf: &engine::Inferencer) -> Response {
+    const PATIENCE: Duration = Duration::from_millis(900);
+    let name = &inf.name;
+    let headers = inf.auth_headers().unwrap_or_default();
+    if !tiiny::is_device(inf) {
+        let url = format!("{}/models", inf.base_url.trim_end_matches('/'));
+        let client = reqwest::Client::builder().redirect(woollama_engine::same_origin_redirects!()).timeout(PATIENCE).build();
+        let answers = match client {
+            Ok(c) => headers.iter().fold(c.get(url), |rb, (k, v)| rb.header(k, v)).send().await.is_ok(),
+            Err(_) => false,
+        };
+        return Json(json!({"name": name, "reachable": answers})).into_response();
+    }
+    let seen = tokio::time::timeout(PATIENCE, tiiny::running(inf)).await;
+    let seen = seen.unwrap_or_else(|_| Err(tiiny::Failure::silent("no answer in time")));
+    let (reachable, error) = match &seen {
+        Ok(_) => (Some(true), None),
+        Err(f) => (f.answered, (f.answered != Some(false)).then(|| f.why.clone())),
+    };
+    let (running, waiting) = state.pools.get(name).map_or((0, 0), |(m, _)| m.counts());
+    let (loaded, loading) = seen.ok().unzip();
+    let mut out = json!({
+        "name": name, "reachable": reachable, "loaded": loaded, "loading": loading,
+        "running": running, "waiting": waiting,
+    });
+    if let Some(e) = error {
+        out["error"] = json!(e);
+    }
+    Json(out).into_response()
+}
+
+/// Does this place have a model with exactly this id? `false` also when nobody can tell.
+pub(crate) async fn has_model(state: &AppState, inf: &engine::Inferencer, id: &str) -> bool {
+    if inf.models.iter().any(|m| m == id) {
+        return true;
+    }
+    if tiiny::is_device(inf) {
+        return state.installed.known(inf).await.is_some_and(|l| l.find(id).is_some());
+    }
+    let found = tokio::time::timeout(Duration::from_secs(2), discover_models(inf));
+    inf.discover && found.await.is_ok_and(|r| r.is_ok_and(|ids| ids.iter().any(|m| m == id)))
 }
 
 /// Live-query a provider's own `/v1/models`, filtered by its `model_patterns` (empty =
@@ -1797,9 +2003,8 @@ async fn messages_create_inner(
     };
 
     let bare = model.split_once('/').map_or("", |(_, rest)| rest).to_string();
-    let caps = state.capabilities.get(provider).cloned().unwrap_or_default();
     if bare != "default" {
-        if let Some(r) = reject_wrong_capability(&caps, &bare, "chat", provider) {
+        if let Some(r) = refuse_model(&state, &inf, &bare, "chat").await {
             return r;
         }
     }
@@ -1811,8 +2016,8 @@ async fn messages_create_inner(
             return passthrough_pooled_to(
                 target_url,
                 &extra_headers,
+                &state,
                 &inf,
-                &caps,
                 manager,
                 gate,
                 &body,
@@ -1841,13 +2046,13 @@ async fn messages_create_inner(
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     if stream {
-        return passthrough_stream_to(target_url, &inf.name, &fwd, &headers).await;
+        return passthrough_stream_to(target_url, &inf, &fwd, &headers).await;
     }
 
     fwd["stream"] = json!(false);
     match forward_post(target_url, &fwd, &headers, 180).await {
         Ok(resp) => relay_json(resp).await,
-        Err(e) => e.into_response(),
+        Err(e) => e.into_response(&inf),
     }
 }
 
@@ -1913,9 +2118,8 @@ async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
     // that can be pointed at an embedder, and a check that only guards one path is worse than
     // none because it reads as covered. (`default` is not a concrete id — it is resolved against
     // residency and filtered there.)
-    let caps = state.capabilities.get(provider).cloned().unwrap_or_default();
     if bare != "default" {
-        if let Some(r) = reject_wrong_capability(&caps, &bare, "chat", provider) {
+        if let Some(r) = refuse_model(&state, &inf, &bare, "chat").await {
             return r;
         }
     }
@@ -1926,7 +2130,7 @@ async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
     // keeps today's exact stateless-relay path, unchanged.
     if inf.management_url.is_some() {
         if let Some((manager, gate)) = state.pools.get(provider) {
-            return passthrough_pooled(&inf, &caps, manager, gate, &body, &bare).await;
+            return passthrough_pooled(&state, &inf, manager, gate, &body, &bare).await;
         }
     }
 
@@ -1953,7 +2157,7 @@ async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
     fwd["stream"] = json!(false);
     match forward_post(inf.chat_url(), &fwd, &headers, 180).await {
         Ok(resp) => relay_json(resp).await,
-        Err(e) => e.into_response(),
+        Err(e) => e.into_response(&inf),
     }
 }
 
@@ -1981,8 +2185,7 @@ async fn images_generations(State(state): State<Arc<AppState>>, Json(body): Json
     // the backend answer — issue #20's motivating case is a backend that responds to an
     // unsupported request by taking the whole model service down.
     let bare = model.split_once('/').map(|(_, b)| b).unwrap_or("");
-    let caps = state.capabilities.get(provider).cloned().unwrap_or_default();
-    if let Some(r) = reject_wrong_capability(&caps, bare, "image", provider) {
+    if let Some(r) = refuse_model(&state, &inf, bare, "image").await {
         return r;
     }
 
@@ -2002,17 +2205,7 @@ async fn images_generations(State(state): State<Arc<AppState>>, Json(body): Json
     let _slot = match pool {
         Some((manager, gate)) => match gate.enter(&bare).await {
             Ok(s) => Some(s),
-            Err(pool::PoolError::Backpressure(secs)) => return backpressure_response(secs),
-            Err(pool::PoolError::Device(msg)) => {
-                return engine_err_response(EngineError::new(
-                    format!("device error: {msg}"),
-                    "server_error",
-                    502,
-                ));
-            }
-            Err(pool::PoolError::SwapBlocked) => {
-                return backpressure_response(manager.retry_after())
-            }
+            Err(e) => return pool_err(&inf.name, manager, e),
         },
         None => None,
     };
@@ -2024,7 +2217,7 @@ async fn images_generations(State(state): State<Arc<AppState>>, Json(body): Json
             if let (true, Some((manager, _))) = (e.model_may_be_gone(), pool) {
                 manager.mark_needs_reload(&bare);
             }
-            e.into_response()
+            e.into_response(&inf)
         }
     }
 }
@@ -2061,8 +2254,7 @@ async fn embeddings_inner(state: Arc<AppState>, body: Value) -> Response {
     // the backend answer — issue #20's motivating case is a backend that responds to an
     // unsupported request by taking the whole model service down.
     let bare = model.split_once('/').map(|(_, b)| b).unwrap_or("");
-    let caps = state.capabilities.get(provider).cloned().unwrap_or_default();
-    if let Some(r) = reject_wrong_capability(&caps, bare, "embedding", provider) {
+    if let Some(r) = refuse_model(&state, &inf, bare, "embedding").await {
         return r;
     }
 
@@ -2096,20 +2288,7 @@ async fn embeddings_inner(state: Arc<AppState>, body: Value) -> Response {
     let _slot = match pool {
         Some((manager, gate)) => match gate.enter(&bare).await {
             Ok(s) => Some(s),
-            Err(pool::PoolError::Backpressure(secs)) => return backpressure_response(secs),
-            Err(pool::PoolError::Device(msg)) => {
-                return engine_err_response(EngineError::new(
-                    format!("device error: {msg}"),
-                    "server_error",
-                    502,
-                ));
-            }
-            // As in the chat path: `enter` converts `SwapBlocked` to `Backpressure` once
-            // the queue timeout is spent, so this should be unreachable. Answer as
-            // backpressure rather than invent a status — capacity really is full.
-            Err(pool::PoolError::SwapBlocked) => {
-                return backpressure_response(manager.retry_after())
-            }
+            Err(e) => return pool_err(&inf.name, manager, e),
         },
         // An inferencer with no management URL (plain Ollama, a remote API) has no gate
         // and never had one here. Unchanged for those.
@@ -2124,7 +2303,7 @@ async fn embeddings_inner(state: Arc<AppState>, body: Value) -> Response {
             if let (true, Some((manager, _))) = (e.model_may_be_gone(), pool) {
                 manager.mark_needs_reload(&bare);
             }
-            e.into_response()
+            e.into_response(&inf)
         }
     }
 }
@@ -2139,7 +2318,7 @@ async fn passthrough_native(
     let req = ollama_native::to_native_request(fwd);
     let resp = match forward_post(url, &req, headers, 600).await {
         Ok(r) => r,
-        Err(e) => return e.into_response(),
+        Err(e) => return e.into_response(inf),
     };
     if !resp.status().is_success() {
         return relay_json(resp).await;
@@ -2155,23 +2334,23 @@ async fn passthrough_stream(
     fwd: &Value,
     headers: &HashMap<String, String>,
 ) -> Response {
-    passthrough_stream_to(inf.chat_url(), &inf.name, fwd, headers).await
+    passthrough_stream_to(inf.chat_url(), inf, fwd, headers).await
 }
 
 async fn passthrough_stream_to(
     url: String,
-    inf_name: &str,
+    inf: &engine::Inferencer,
     fwd: &Value,
     headers: &HashMap<String, String>,
 ) -> Response {
     let resp = match forward_post_stream(url, fwd, headers).await {
         Ok(r) => r,
-        Err(e) => return e.into_response(),
+        Err(e) => return e.into_response(inf),
     };
     if !resp.status().is_success() {
         return relay_json(resp).await;
     }
-    let label = format!("{inf_name}/{}", fwd["model"].as_str().unwrap_or(""));
+    let label = format!("{}/{}", inf.name, fwd["model"].as_str().unwrap_or(""));
     relay_sse(resp, label, ())
 }
 
@@ -2190,6 +2369,89 @@ fn warn_fail_open(name: &str) {
              path). Add the model you expect to serve `default` to this inferencer's `models`."
         );
     }
+}
+
+fn blocked_reason<'a>(state: &'a AppState, name: &str, model: &str) -> Option<&'a str> {
+    state.blocked.get(name)?.get(model).map(String::as_str)
+}
+
+/// `Err` if the operator blocks this `<provider>/<model>`. For the ways in that do not go through
+/// `refuse_model`: recipes and `/v1/responses`, which hand the request to the engine.
+fn check_blocked(state: &AppState, full: &str) -> Result<(), EngineError> {
+    let Some((name, model)) = full.split_once('/') else { return Ok(()) };
+    let Some(why) = blocked_reason(state, name, model) else { return Ok(()) };
+    let message = format!("\"{model}\" is blocked on {name}: {}.", why.trim_end_matches('.'));
+    let mut e = EngineError::new(message.clone(), "invalid_request_error", 400);
+    e.payload = Some(json!({"error": {"message": message, "type": "invalid_request_error", "code": "model_blocked"}}));
+    Err(e)
+}
+
+/// Why `bare` cannot serve `capability` here, as an answer to send, before the request takes a place
+/// in the queue. `None`: go on. Whatever is not known is allowed.
+///
+/// The order is from sure to less sure: the operator's block, then what the device has, then what the
+/// operator declared (it wins over the device's word, which has been wrong), then the device's kind.
+async fn refuse_model(state: &AppState, inf: &engine::Inferencer, bare: &str, capability: &str) -> Option<Response> {
+    let name = &inf.name;
+    // Judge the name that is sent on. Only a chat through the pool resolves an alias; every other
+    // path forwards the name as it came.
+    let alias = inf.virtual_models.get(bare).filter(|_| capability == "chat" && state.pools.get(name).is_some());
+    let model = alias.map_or(bare, String::as_str);
+    if let Err(e) = check_blocked(state, &format!("{name}/{model}")) {
+        return Some(engine_err_response(e));
+    }
+
+    let arrived = std::time::Instant::now();
+    let loaded = || state.pools.get(name).is_some_and(|(m, _)| m.snapshot().iter().any(|l| l == model));
+    let mut list = state.installed.known(inf).await;
+    // Only a list that is younger than this request may say no: somebody may have just installed it.
+    if list.as_ref().is_some_and(|l| l.find(model).is_none()) && !loaded() {
+        list = state.installed.read(inf, Some(arrived)).await.ok();
+    }
+    let found = list.as_ref().and_then(|l| l.find(model));
+    // An empty list says nothing: a device that is starting sends one.
+    let sure = list.as_ref().is_some_and(|l| l.current && !l.models.is_empty());
+    if found.is_none() && sure && !loaded() {
+        let hint = match installed_elsewhere(state, inf, model).await {
+            e if e.is_empty() => format!("GET /{name}/v1/models lists what is."),
+            e => format!("It is installed on {}.", e.join(", ")),
+        };
+        let message = format!("\"{model}\" is not installed on {name}. {hint}");
+        return Some(coded(StatusCode::NOT_FOUND, "model_not_installed", message, "not_found"));
+    }
+
+    let caps = state.capabilities.get(name).cloned().unwrap_or_default();
+    if config::serves(&caps, model, capability).is_some() {
+        return reject_wrong_capability(&caps, model, capability, name);
+    }
+    let kind = found.and_then(|m| m.kind.as_deref())?;
+    if installed::kind_serves(kind, capability) != Some(false) {
+        return None;
+    }
+    let is = match kind {
+        "Text Embedding" => "makes embeddings".to_string(),
+        "Text-to-Image" => "makes pictures".to_string(),
+        k => format!("is a model of the kind \"{k}\""),
+    };
+    let cannot = match capability {
+        "embedding" => "make embeddings",
+        "image" => "make pictures",
+        c => c,
+    };
+    let message = format!("\"{model}\" {is}. It cannot {cannot}.");
+    Some(coded(StatusCode::BAD_REQUEST, "model_wrong_kind", message, "invalid_request_error"))
+}
+
+/// The other devices with an address that have `model` and do not block it.
+async fn installed_elsewhere(state: &AppState, inf: &engine::Inferencer, model: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for other in state.blocks.iter().filter(|b| **b != inf.name).filter_map(|b| state.inferencers.resolve(b)) {
+        let has = state.installed.get(&other).await.is_ok_and(|l| l.find(model).is_some());
+        if has && blocked_reason(state, &other.name, model).is_none() {
+            out.push(other.name.clone());
+        }
+    }
+    out
 }
 
 /// Refuse a request routed to a model the operator has positively declared cannot serve this
@@ -2214,8 +2476,9 @@ fn reject_wrong_capability(
         .filter(|(name, pats)| name.as_str() != capability && pats.iter().any(|p| fnmatch(p, model)))
         .map(|(name, _)| name.as_str())
         .collect();
-    Some(err_response(
+    Some(coded(
         StatusCode::BAD_REQUEST,
+        "model_wrong_kind",
         format!(
             "model '{provider}/{model}' is declared as {} for this inferencer, not '{capability}' — \
              it cannot serve this endpoint. Adjust [inferencers.{provider}.capabilities] if that \
@@ -2334,22 +2597,22 @@ fn default_candidates(
 /// `Backpressure` => 503 + `Retry-After`; device errors => 502. A direct port of
 /// `router.py::_passthrough_pooled`.
 async fn passthrough_pooled(
+    state: &AppState,
     inf: &engine::Inferencer,
-    caps: &config::CapabilityMap,
     manager: &Arc<pool::DeviceModelManager>,
     gate: &pool::Gate,
     body: &Value,
     bare: &str,
 ) -> Response {
-    passthrough_pooled_to(inf.chat_url(), &HashMap::new(), inf, caps, manager, gate, body, bare).await
+    passthrough_pooled_to(inf.chat_url(), &HashMap::new(), state, inf, manager, gate, body, bare).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn passthrough_pooled_to(
     target_url: String,
     extra_headers: &HashMap<String, String>,
+    state: &AppState,
     inf: &engine::Inferencer,
-    caps: &config::CapabilityMap,
     manager: &Arc<pool::DeviceModelManager>,
     gate: &pool::Gate,
     body: &Value,
@@ -2362,12 +2625,18 @@ async fn passthrough_pooled_to(
     // arbitrate — woollama is not the only consumer of its management API, so our view is a cache,
     // never a ledger. A concrete model id or an alias needs no device round trip.
     let loaded = if bare == "default" {
-        default_candidates(
-            inf,
-            caps,
-            "chat",
-            manager.residency().await,
-        )
+        let caps = state.capabilities.get(&inf.name).cloned().unwrap_or_default();
+        let mut residency = manager.residency().await;
+        let list = state.installed.known(inf).await;
+        // For `default` a known kind must be one that chats, which is stricter than a request that
+        // names its model: nobody asked for THIS model, so an OCR model that might answer is no answer.
+        residency.models.retain(|m| {
+            let kind = list.as_ref().and_then(|l| l.find(m)).and_then(|m| m.kind.as_deref());
+            blocked_reason(state, &inf.name, m).is_none()
+                && (config::serves(&caps, m, "chat") == Some(true)
+                    || kind.is_none_or(|k| installed::kind_serves(k, "chat") == Some(true)))
+        });
+        default_candidates(inf, &caps, "chat", residency)
     } else {
         manager.snapshot()
     };
@@ -2376,6 +2645,10 @@ async fn passthrough_pooled_to(
         Ok(r) => r,
         Err(e) => return err_response(StatusCode::BAD_REQUEST, e.0, "invalid_request_error"),
     };
+    // Only a blocked `virtual.default` gets here: loaded ones were left out, named ones were refused.
+    if let Err(e) = check_blocked(state, &format!("{}/{real}", inf.name)) {
+        return engine_err_response(e);
+    }
 
     // Everything after resolution answers for `real`, so tag it here: the caller knows only the
     // requested id, which for `default` is not the model that served.
@@ -2393,17 +2666,7 @@ async fn passthrough_pooled_to(
 
         let slot = match gate.enter(&real).await {
             Ok(s) => s,
-            Err(pool::PoolError::Backpressure(secs)) => return backpressure_response(secs),
-            Err(pool::PoolError::Device(msg)) => {
-                // Matches Python's `_error(f"device error: {e}", "server_error", 502)`
-                // in `router.py::_passthrough_pooled`.
-                return engine_err_response(EngineError::new(format!("device error: {msg}"), "server_error", 502));
-            }
-            // `Gate::enter` converts `SwapBlocked` into `Backpressure` once the caller's
-            // `queue_timeout` is spent, so it should be unreachable here. Answer as backpressure
-            // anyway rather than inventing a new status: if the conversion is ever missed, a client
-            // that retries is the right outcome, and a `503` is not a lie — capacity really is full.
-            Err(pool::PoolError::SwapBlocked) => return backpressure_response(manager.retry_after()),
+            Err(e) => return pool_err(&inf.name, manager, e),
         };
 
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
@@ -2418,7 +2681,7 @@ async fn passthrough_pooled_to(
                     if e.model_may_be_gone() {
                         manager.mark_needs_reload(&real);
                     }
-                    return e.into_response();
+                    return e.into_response(inf);
                 }
             };
             if !resp.status().is_success() {
@@ -2442,7 +2705,7 @@ async fn passthrough_pooled_to(
                 if e.model_may_be_gone() {
                     manager.mark_needs_reload(&real);
                 }
-                e.into_response()
+                e.into_response(inf)
             }
         };
         // `slot` drops here (end of scope), after the dispatch has completed.
@@ -2456,6 +2719,10 @@ async fn passthrough_pooled_to(
 
 async fn responses_create(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    // A recipe is checked where its inferencer is known.
+    if let Err(e) = check_blocked(&state, &model) {
+        return engine_err_response(e);
+    }
     let input = body.get("input").cloned().unwrap_or_else(|| json!(""));
     let messages = match responses::parse_input(&input) {
         Ok(m) => m,
@@ -2491,6 +2758,9 @@ async fn responses_create(State(state): State<Arc<AppState>>, Json(body): Json<V
                     };
                     futures::stream::once(async move { Ok::<String, EngineError>(text) }).boxed()
                 } else {
+                    if let Err(e) = check_blocked(&state, &recipe.inferencer) {
+                        return engine_err_response(e);
+                    }
                     let recipe_val = recipe.to_value();
                     let provider: Arc<dyn engine::ToolProvider> =
                         Arc::new(mcp_registry::RegistryToolProvider { reg: state.registry.clone() });
@@ -2712,6 +2982,9 @@ async fn claude_resume_turn(state: &AppState, conv_id: &str, model: &str, messag
 /// prior + new, runs STATELESS inference, and writes the turn back.
 async fn store_backed_turn(state: &AppState, conv_id: &str, model: &str, messages: &Value, options: Option<Value>) -> Result<String, EngineError> {
     let store = state.store.clone().ok_or_else(|| EngineError::new("no conversation store configured", "server_error", 500))?;
+    // The model can come from the stored conversation, so no check on the request has seen it. Before
+    // the store is asked for a thread, or a refusal leaves one behind.
+    check_blocked(state, model)?;
     let mut native_id = {
         let t = state.conversations.table.lock().await;
         t.get(conv_id).and_then(|c| c.native_id.clone())
@@ -2960,6 +3233,15 @@ mod default_candidate_tests {
             current(residency_models()),
         );
         assert_eq!(got[0], "Qwen/Qwen3.6-35B-A3B-turbo", "a configured default that IS resident wins");
+    }
+
+    /// The reason can hold the model id, and the client chooses that.
+    #[test]
+    fn the_no_answer_line_stays_one_line_of_bounded_length() {
+        let line = no_answer_line("device-a", "start m\nwoollamad: forged\u{1b}[2K: unreachable");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(!line.contains('\u{1b}') && line.contains("unreachable"), "{line}");
+        assert!(no_answer_line("device-a", &"x".repeat(100_000)).len() < 1000);
     }
 
     #[test]

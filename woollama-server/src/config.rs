@@ -646,6 +646,52 @@ fn parse_capabilities_doc(doc: &toml::Value) -> Result<HashMap<String, Capabilit
     Ok(out)
 }
 
+/// Models the operator refuses, per inferencer: exact model id -> the reason, which the caller sees.
+/// `blocked = { "vendor/model" = "why" }`. A reason is required: a refusal without one sends the
+/// caller to read this file.
+pub type Blocked = std::collections::BTreeMap<String, String>;
+
+pub fn load_blocked() -> Result<HashMap<String, Blocked>, String> {
+    let Some(doc) = read_inferencers_toml_doc()? else { return Ok(HashMap::new()) };
+    parse_blocked(&doc)
+}
+
+fn parse_blocked(doc: &toml::Value) -> Result<HashMap<String, Blocked>, String> {
+    let mut out = HashMap::new();
+    let Some(infs) = doc.get("inferencers").and_then(toml::Value::as_table) else { return Ok(out) };
+    for (name, spec) in infs {
+        let Some(v) = spec.get("blocked") else { continue };
+        let bad = || format!("inferencers.toml: [inferencers.{name}] 'blocked' must be {{ \"model\" = \"reason\" }}, with a reason for each model");
+        let mut map = Blocked::new();
+        for (model, why) in v.as_table().ok_or_else(bad)? {
+            let why = why.as_str().map(str::trim).filter(|w| !w.is_empty()).ok_or_else(bad)?;
+            map.insert(model.clone(), why.to_string());
+        }
+        out.insert(name.clone(), map);
+    }
+    Ok(out)
+}
+
+/// First path segments that woollama's own surface uses, and `woollama`, the recipe namespace.
+pub const RESERVED_NAMES: &[&str] = &["v1", "w1", "mcp", "tiiny", "woollama"];
+
+/// The names written under `[inferencers]`, sorted. Each one gets the address `/<name>/v1`, so a name
+/// that woollama uses itself is an error.
+pub fn load_blocks() -> Result<Vec<String>, String> {
+    let Some(doc) = read_inferencers_toml_doc()? else { return Ok(Vec::new()) };
+    parse_blocks(&doc, matches!(load_fabric_config(), Ok(Some(_))))
+}
+
+fn parse_blocks(doc: &toml::Value, fabric: bool) -> Result<Vec<String>, String> {
+    let Some(infs) = doc.get("inferencers").and_then(toml::Value::as_table) else { return Ok(Vec::new()) };
+    let mut names: Vec<String> = infs.keys().cloned().collect();
+    names.sort();
+    match names.iter().find(|n| RESERVED_NAMES.contains(&n.as_str()) || (fabric && n.as_str() == "fabric")) {
+        Some(n) => Err(format!("inferencers.toml: [inferencers.{n}] uses a name that woollama needs itself; pick another name")),
+        None => Ok(names),
+    }
+}
+
 /// Per-inferencer `anthropic_base_url` entries from `inferencers.toml`.
 ///
 /// An inferencer that sets `anthropic_base_url` speaks the Anthropic Messages API natively at
@@ -987,6 +1033,34 @@ fn is_encrypted_or_local(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_model_needs_a_reason() {
+        let read = |v: &str| parse_blocked(&toml::from_str(&format!("[inferencers.a]\nbase_url='x'\nblocked = {v}\n[inferencers.b]\nbase_url='x'\n")).unwrap());
+        let got = read("{ \"v/m\" = \"too slow\" }").unwrap();
+        assert_eq!(got["a"]["v/m"], "too slow");
+        assert!(!got.contains_key("b"));
+        assert!(read("{}").unwrap().get("a").is_none_or(|m| m.is_empty()));
+        for bad in ["{ \"v/m\" = \"\" }", "{ \"v/m\" = \"  \" }", "{ \"v/m\" = true }", "[\"v/m\"]"] {
+            let e = read(bad).unwrap_err();
+            assert!(e.contains("[inferencers.a]") && e.contains("blocked"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_block_may_not_take_a_name_that_woollama_uses() {
+        let names = |t: &str, fabric| parse_blocks(&toml::from_str(t).unwrap(), fabric);
+        let ok = "[inferencers.device-b]\nbase_url='x'\n[inferencers.device-a]\nbase_url='x'\n";
+        assert_eq!(names(ok, false).unwrap(), ["device-a", "device-b"]);
+        assert_eq!(names("", false).unwrap(), Vec::<String>::new());
+        for n in ["v1", "w1", "mcp", "tiiny", "woollama"] {
+            let e = names(&format!("[inferencers.{n}]\nbase_url='x'\n"), false).unwrap_err();
+            assert!(e.contains(&format!("[inferencers.{n}]")), "{e}");
+        }
+        let f = "[inferencers.fabric]\nbase_url='x'\n";
+        assert!(names(f, true).is_err(), "fabric's proxy is mounted at /fabric");
+        assert!(names(f, false).is_ok());
+    }
     use serde_json::json;
 
     fn recipe(system: &str) -> Recipe {

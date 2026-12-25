@@ -11,7 +11,28 @@
   `base_url` that depends on a redirect to another origin (for example `http` to `https`) must be
   changed to the final address.
 
+### Changed
+
+- **A load that takes longer than `load_timeout` is a `503`, not a `502`.** The load goes on, so the
+  client should come back: the answer has `Retry-After: 30` and the code `model_loading`.
+- **`GET /v1/models` lists the installed models of a device block that has no `models` list.** Before,
+  such a block showed only its aliases and what was loaded.
+- **`default` picks only a model whose kind can chat**, when the device gives the kind.
+- **An inferencer may not be called `v1`, `w1`, `mcp`, `tiiny` or `woollama`** (or `fabric` with a fabric
+  backend). `woollamad` does not start with such a block.
+
 ### Features
+
+- **An address for each configured inferencer: `/<name>/v1`.** Chat, messages, embeddings and images,
+  with the backend's own model ids and no prefix. It shares the queue of `/v1`, so `parallel` holds
+  over both.
+- **`GET /<name>/v1/models`** shows what a device has installed, with the kind and whether it is loaded.
+- **`GET /<name>/v1/status`** says what a device is doing: loaded, loading, running, waiting. It answers
+  within a second and never loads a model.
+- **Errors name the cause and the next step**, with a stable `error.code`: `model_not_installed`,
+  `model_wrong_kind`, `model_blocked`, `device_busy`, `model_loading`, `device_unreachable`,
+  `device_error`, `unknown_device`. A request that cannot work is refused before it waits in the queue.
+- **`blocked`**, a table of model ids with a reason, refuses a model at every path.
 
 - **Tiiny page, mobile v1 (read-only).** `/tiiny/api/devices` now carries `note`, `disk`,
   `week_tokens` and `license` (held, free or unknown, read from `slurm-licenses.json`; no job id or name) for each device, and

@@ -477,6 +477,72 @@ Models are still **routable by raw id** (`anthropic/claude-opus-4-8`) whether or
 not they're listed — `models`/`discover` only control *discoverability* in
 `GET /v1/models` (what a list-backed picker can offer).
 
+### An address for each inferencer (`/<name>/v1`)
+
+Every inferencer that is **written in this file** has its own address, with the backend's own model
+ids. Set a client's base URL to it, and type the model as the backend names it:
+
+```bash
+curl http://127.0.0.1:<port>/device/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model": "vendor/chat-1", "messages": [{"role": "user", "content": "Hi"}]}'
+```
+
+| Address | What it does |
+|---|---|
+| `POST /<name>/v1/chat/completions` | As `/v1/chat/completions` with `<name>/<model>` |
+| `POST /<name>/v1/messages` | As `/v1/messages`; needs `anthropic_base_url` |
+| `POST /<name>/v1/embeddings`, `/images/generations` | As the same paths under `/v1` |
+| `GET /<name>/v1/models` | What this inferencer can serve. For a device: what it has **installed**, with `kind` and `loaded` |
+| `GET /<name>/v1/status` | For a device: `reachable`, `loaded`, `loading`, and how many requests are `running` and `waiting`. It answers within a second and never loads a model. If the device refuses the question, `error` says why. For other inferencers: only `reachable` |
+
+- An address is a second name, not a second way in. A request there and a request at `/v1` share one
+  queue, so `parallel` holds over both.
+- `default` and the aliases in `virtual` work for a chat.
+- `<name>/<model>` is accepted too, and `<name>/` is removed. An id that the backend lists with that
+  start, such as `openrouter/auto` in a block `openrouter`, is kept. For a block with no `models` and no
+  `discover`, woollama cannot know: write `openrouter/openrouter/auto`.
+- `/v1` and `<name>/<model>` keep working. `/v1/responses` and recipes have no such address.
+- A built-in provider has an address only if it has a block in this file.
+- A block may not be called `v1`, `w1`, `mcp`, `tiiny` or `woollama`, and not `fabric` when a fabric
+  backend is configured. `woollamad` then refuses to start, and `check-config` says why.
+
+The list of installed models is read from the device and kept for a minute. If the device does not
+answer, `/<name>/v1/models` shows the last list with the header `x-woollama-stale: 1`. A device block
+**without** a `models` list also shows its installed models in `GET /v1/models`.
+
+#### Errors that say what to do next
+
+These errors carry a stable `error.code`. On `/v1/messages` they have the Anthropic form, which has no
+`code`.
+
+| HTTP | `code` | Meaning |
+|---|---|---|
+| 404 | `unknown_device` | No inferencer in this file has that name. The message lists the names |
+| 404 | `unknown_path` | The address exists, the path does not |
+| 400 | `model_missing` | The request names no model |
+| 404 | `model_not_installed` | The device does not have it. The message names another device that does |
+| 400 | `model_wrong_kind` | The model does something else, for example embeddings |
+| 400 | `model_blocked` | The operator blocks it. The message has the reason |
+| 503 | `device_busy` | The queue is full or the wait was too long. `Retry-After` is set |
+| 503 | `model_loading` | The load took longer than `load_timeout` and goes on. `Retry-After: 30` |
+| 502 | `device_unreachable` | Nothing answered. For an inferencer that is no device, the message has the cause |
+| 502 | `device_error` | The device answered with a failure, or woollama has no key to ask it with |
+
+A model is refused as not installed only with a list that woollama read after the request came in. With no list, or a model whose kind the device does not
+give, the request goes to the device.
+
+#### Blocking a model
+
+```toml
+[inferencers.device]
+blocked = { "vendor/bad-1" = "wrong output in the test of 2026-01-02" }
+```
+
+Each key is one exact model id: no pattern, and the case matters. Each value is the reason, and the
+caller sees it. A blocked model is refused at every path, recipes included, and `default` never picks
+it. This is a guard against mistakes, not access control.
+
 ### Model pooling / device-aware inferencers (optional)
 
 An inferencer that declares `management_url` becomes **device-aware**: woollama
@@ -494,7 +560,7 @@ parallel = 1                                # concurrent requests the backend se
 pool_max = 2                                # max concurrently-loaded models before eviction
 queue_max = 8                               # requests queued per model before 503
 queue_timeout = 30                          # seconds a queued request waits before 503
-load_timeout = 120                          # seconds to wait for a model to load before 502
+load_timeout = 120                          # seconds to wait for a model to load before 503
 
 [inferencers.device.virtual]
 default = "big-model-7b"     # device/default -> whatever's currently loaded, else this
@@ -508,7 +574,7 @@ coder = "code-model-14b"     # device/coder -> code-model-14b
 | `pool_max` | — | Max models kept loaded at once. When a new model is needed at capacity, the LRU **idle** model is evicted to fit (never a model that's in-flight or has a queued request). If every loaded model is busy, the request **waits** for one to free up rather than being refused — see *Queueing across a model swap* below. Unset ⇒ no cap and no auto-eviction. |
 | `queue_max` | — | Max requests queued per model (not per device) before woollama returns `503` + `Retry-After` instead of enqueuing more. Unset ⇒ no queue-depth limit (only `queue_timeout` bounds the wait). |
 | `queue_timeout` | — | Seconds a request waits for its turn before woollama gives up and returns `503` + `Retry-After` (default `30`). Bounds the waits around a load: a place in a model's queue, and — since v0.15 — a **model swap** on a full device. The load itself is bounded by `load_timeout`. |
-| `load_timeout` | — | Seconds woollama waits for a model to report running after it asks the backend to start it (default `120`). Past that, the request fails with `502`. Raise it for large models on a slow device. A value that is not a number of seconds above `0` and at most `86400` stops the config from loading. Routes sharing a `management_url` use the **largest** value among them, and a route that omits the key counts as `120`. The Ollama management protocol ignores it. |
+| `load_timeout` | — | Seconds woollama waits for a model to report running after it asks the backend to start it (default `120`). Past that, the request fails with `503` (`model_loading`) and the load goes on. Raise it for large models on a slow device. A value that is not a number of seconds above `0` and at most `86400` stops the config from loading. Routes sharing a `management_url` use the **largest** value among them, and a route that omits the key counts as `120`. The Ollama management protocol ignores it. |
 | `virtual` | — | Table of alias → real model id. The reserved key `default` resolves `<provider>/default` against the backend's **current residency, read from the backend itself** at request time, falling back to this table entry if nothing is loaded. Other keys are ordinary aliases (`<provider>/<alias>` → the real id). |
 | `note` | — | A short text the Tiiny web page (`/tiiny/`) shows on the device's card, for example a known fault. Display only. Not inherited from a built-in. |
 | `license` | — | The Slurm license that guards the device (for example `tiiny-dev`). The Tiiny web page (`/tiiny/`) shows `held`, `free` or `unknown` for it, read from `slurm-licenses.json` in the config dir (see [Slurm license file](#slurm-licenses-json)). It never shows a job id or name, and never runs a Slurm tool. A stale, missing or malformed file, or a license the file does not list, is `unknown`; the page never guesses. Not inherited from a built-in. |
@@ -554,6 +620,10 @@ currently **resident**, while both of these concern model ids that may not be lo
 Precedence: **config beats discovery beats unknown**, and *unknown always means eligible*. So a
 backend that publishes nothing and has no declarations behaves exactly as it did before, and an
 operator correcting a backend has the last word.
+
+**The kind of an installed model** is used as well. A device lists a `type` for each installed model
+(`Text Generation`, `Text Embedding`, ...). A request for a model of a clearly wrong kind is refused, and
+`default` picks only a model whose kind can chat. Declarations here win over the kind.
 
 #### Knowing which model will actually answer
 

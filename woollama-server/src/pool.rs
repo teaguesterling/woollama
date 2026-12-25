@@ -64,6 +64,12 @@ use woollama_engine::resolver::{self, PoolEntry};
 #[derive(Debug, Clone, PartialEq)]
 pub enum PoolError {
     Device(String),
+    /// The management API did not answer at all. Not `Device`: there is nothing wrong to report
+    /// about the model, and the caller's next step is to look at the device.
+    Unreachable(String),
+    /// The start was accepted, and the model was not running after `secs`. The load goes on, so
+    /// the caller should come back: that is why it is not an error of the device.
+    LoadTimeout { model: String, secs: f64 },
     Backpressure(f64),
     /// Capacity is full and every loaded model is busy, so a swap cannot happen *yet*.
     ///
@@ -76,7 +82,8 @@ pub enum PoolError {
 impl std::fmt::Display for PoolError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PoolError::Device(msg) => write!(f, "{msg}"),
+            PoolError::Device(msg) | PoolError::Unreachable(msg) => write!(f, "{msg}"),
+            PoolError::LoadTimeout { model, secs } => write!(f, "start {model}: not running after {secs}s"),
             PoolError::Backpressure(retry_after) => {
                 write!(f, "backpressure; retry after {retry_after}s")
             }
@@ -356,7 +363,7 @@ impl RestBackend {
         let (status, r) = self
             .call(&self.running, None)
             .await
-            .map_err(|e| PoolError::Device(format!("device unreachable: {e}")))?;
+            .map_err(|e| PoolError::Unreachable(format!("device unreachable: {e}")))?;
         if !ok(status) {
             let text = r.text().await.unwrap_or_default();
             return Err(PoolError::Device(format!("running query failed: {status} {}", truncate(&text, 200))));
@@ -446,7 +453,7 @@ impl DeviceBackend for RestBackend {
         let (status, r) = self
             .call(&self.start, Some(real_id))
             .await
-            .map_err(|e| PoolError::Device(format!("start {real_id}: unreachable: {e}")))?;
+            .map_err(|e| PoolError::Unreachable(format!("start {real_id}: unreachable: {e}")))?;
         if !ok(status) {
             let text = r.text().await.unwrap_or_default();
             return Err(PoolError::Device(format!(
@@ -461,14 +468,14 @@ impl DeviceBackend for RestBackend {
             }
             tokio::time::sleep(Duration::from_secs_f64(self.poll_interval)).await;
         }
-        Err(PoolError::Device(format!("start {real_id}: not running after {}s", self.load_timeout)))
+        Err(PoolError::LoadTimeout { model: real_id.to_string(), secs: self.load_timeout })
     }
 
     async fn unload(&self, real_id: &str) -> Result<(), PoolError> {
         let (status, r) = self
             .call(&self.stop, Some(real_id))
             .await
-            .map_err(|e| PoolError::Device(format!("stop {real_id}: unreachable: {e}")))?;
+            .map_err(|e| PoolError::Unreachable(format!("stop {real_id}: unreachable: {e}")))?;
         if !ok(status) {
             let text = r.text().await.unwrap_or_default();
             return Err(PoolError::Device(format!(
@@ -527,7 +534,7 @@ impl OllamaBackend {
             .json(&body)
             .send()
             .await
-            .map_err(|e| PoolError::Device(format!("generate {real_id}: unreachable: {e}")))?;
+            .map_err(|e| PoolError::Unreachable(format!("generate {real_id}: unreachable: {e}")))?;
         let status = r.status();
         if !ok(status) {
             let text = r.text().await.unwrap_or_default();
@@ -549,7 +556,7 @@ impl DeviceBackend for OllamaBackend {
             .get(url)
             .send()
             .await
-            .map_err(|e| PoolError::Device(format!("device unreachable: {e}")))?;
+            .map_err(|e| PoolError::Unreachable(format!("device unreachable: {e}")))?;
         let status = r.status();
         if !ok(status) {
             let text = r.text().await.unwrap_or_default();
@@ -823,6 +830,12 @@ impl DeviceModelManager {
     /// callers re-check the real state.
     pub async fn await_swap_change(rx: &mut watch::Receiver<u64>, timeout: Duration) {
         let _ = tokio::time::timeout(timeout, rx.changed()).await;
+    }
+
+    /// (in work, waiting), over all models: what the device is doing for woollama.
+    pub fn counts(&self) -> (u32, u32) {
+        let entries = self.entries.lock().unwrap();
+        entries.values().fold((0, 0), |(r, w), e| (r + e.in_flight, w + e.queued))
     }
 
     pub fn queued(&self, real_id: &str) -> u32 {

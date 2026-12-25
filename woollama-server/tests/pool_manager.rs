@@ -216,11 +216,11 @@ async fn start_failure_raises_device_error() {
 }
 
 #[tokio::test]
-async fn unreachable_device_raises_device_error() {
+async fn unreachable_device_is_its_own_error() {
     let m = manager_with_config("http://127.0.0.1:1".to_string(), HashMap::new(), 0.01, 1.0, 5.0);
     match m.ensure_loaded("Qwen/Coder", None).await {
-        Err(PoolError::Device(_)) => {}
-        other => panic!("expected PoolError::Device, got {other:?}"),
+        Err(PoolError::Unreachable(_)) => {}
+        other => panic!("expected PoolError::Unreachable, got {other:?}"),
     }
 }
 
@@ -282,13 +282,13 @@ async fn running_query_bad_json_raises_device_error() {
 }
 
 #[tokio::test]
-async fn start_poll_timeout_raises_device_error() {
+async fn a_load_that_takes_too_long_is_not_a_device_error() {
     let device = FakeDevice::spawn(&[]).await;
     device.inner.lock().unwrap().start_no_register = true;
     let m = manager_with_config(device.url.clone(), HashMap::new(), 0.01, 0.05, 5.0);
     match m.ensure_loaded("Qwen/Coder", None).await {
-        Err(PoolError::Device(msg)) => assert!(msg.contains("not running"), "unexpected message: {msg}"),
-        other => panic!("expected PoolError::Device, got {other:?}"),
+        Err(PoolError::LoadTimeout { model, secs }) => assert_eq!((model.as_str(), secs), ("Qwen/Coder", 0.05)),
+        other => panic!("expected PoolError::LoadTimeout, got {other:?}"),
     }
 }
 
