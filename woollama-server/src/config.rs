@@ -1009,6 +1009,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_blocked_model_needs_a_reason() {
+        let read = |v: &str| parse_blocked(&toml::from_str(&format!("[inferencers.a]\nbase_url='x'\nblocked = {v}\n[inferencers.b]\nbase_url='x'\n")).unwrap());
+        let got = read("{ \"v/m\" = \"too slow\" }").unwrap();
+        assert_eq!(got["a"]["v/m"], "too slow");
+        assert!(!got.contains_key("b"));
+        assert!(read("{}").unwrap().get("a").is_none_or(|m| m.is_empty()));
+        for bad in ["{ \"v/m\" = \"\" }", "{ \"v/m\" = \"  \" }", "{ \"v/m\" = true }", "[\"v/m\"]"] {
+            let e = read(bad).unwrap_err();
+            assert!(e.contains("[inferencers.a]") && e.contains("blocked"), "{e}");
+        }
+    }
+
+    #[test]
     fn a_block_may_not_take_a_name_that_woollama_uses() {
         let names = |t: &str, fabric| parse_blocks(&toml::from_str(t).unwrap(), fabric);
         let ok = "[inferencers.device-b]\nbase_url='x'\n[inferencers.device-a]\nbase_url='x'\n";

@@ -421,3 +421,117 @@ async fn a_device_that_never_answered_is_asked_once_and_not_by_every_request() {
     // Each request would otherwise wait out the timeout of a device that is switched off.
     assert_eq!(dev.with(|i| i.list_reads), 1);
 }
+
+// --- why a model cannot be used ------------------------------------------------
+
+const DEFAULT: &str = "virtual = { default = \"vendor/chat-1\" }";
+
+#[tokio::test]
+async fn a_blocked_model_is_refused_with_the_operators_reason() {
+    let dev = device(&[CHAT, ("vendor/bad-1", "Text Generation")], &[]).await;
+    let more = format!("{DEFAULT}\nblocked = {{ \"vendor/bad-1\" = \"failed the test of 2020-01-02\" }}");
+    let base = router_with(&block("device-a", &dev, &more)).await;
+    for (path, model) in [("/device-a/v1", "vendor/bad-1"), ("/v1", "device-a/vendor/bad-1")] {
+        let r = send(&base, &format!("{path}/chat/completions"), ask(model)).await;
+        assert_eq!((r.status, r.code()), (400, "model_blocked"), "{}", r.body);
+        assert_eq!(r.message(), "\"vendor/bad-1\" is blocked on device-a: failed the test of 2020-01-02.");
+    }
+    assert!(dev.served().is_empty() && dev.with(|i| i.started.is_empty()));
+    // `default` passes over it, although it is the one that is loaded.
+    dev.with(|i| i.running.insert("vendor/bad-1".into()));
+    let r = send(&base, "/device-a/v1/chat/completions", ask("default")).await;
+    assert_eq!((r.status, dev.last_model().as_str()), (200, "vendor/chat-1"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_model_that_is_not_installed_is_refused_and_the_other_device_is_named() {
+    let a = device(&[CHAT], &["vendor/chat-1"]).await;
+    let b = device(&[CHAT, ("vendor/big-1", "Text Generation")], &[]).await;
+    let base = router_with(&(block("device-a", &a, DEFAULT) + &block("device-b", &b, DEFAULT))).await;
+    let r = send(&base, "/device-a/v1/chat/completions", ask("vendor/big-1")).await;
+    assert_eq!((r.status, r.code()), (404, "model_not_installed"), "{}", r.body);
+    assert_eq!(r.message(), "\"vendor/big-1\" is not installed on device-a. It is installed on device-b.");
+    let r = send(&base, "/device-a/v1/chat/completions", ask("vendor/none")).await;
+    assert_eq!(r.message(), "\"vendor/none\" is not installed on device-a. GET /device-a/v1/models lists what is.");
+    for (path, body) in [("embeddings", json!({"model": "vendor/none", "input": "x"})), ("images/generations", json!({"model": "vendor/none", "prompt": "x"}))] {
+        let r = send(&base, &format!("/device-a/v1/{path}"), body).await;
+        assert_eq!((r.status, r.code()), (404, "model_not_installed"), "{path}: {}", r.body);
+    }
+    assert!(a.served().is_empty() && a.with(|i| i.started.is_empty()));
+}
+
+#[tokio::test]
+async fn a_model_installed_a_moment_ago_works() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    let base = two_blocks(&dev).await;
+    fetch(&base, "/device-a/v1/models").await;
+    dev.with(|i| i.installed.push(("vendor/new-1".into(), Some("Text Generation".into()))));
+    // The list is a moment old: too old to say no with, once it is past 5 s.
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+    let r = send(&base, "/device-a/v1/chat/completions", ask("vendor/new-1")).await;
+    assert_eq!((r.status, dev.last_model().as_str()), (200, "vendor/new-1"), "{}", r.body);
+    // A client that repeats a wrong name does not make the device read its list each time.
+    let before = dev.with(|i| i.list_reads);
+    for _ in 0..10 {
+        assert_eq!(send(&base, "/device-a/v1/chat/completions", ask("vendor/none")).await.status, 404);
+    }
+    assert!(dev.with(|i| i.list_reads) <= before + 1);
+}
+
+#[tokio::test]
+async fn with_no_list_the_request_goes_to_the_device() {
+    let dev = device(&[], &["vendor/chat-1"]).await;
+    // An empty list says nothing: the device may be starting.
+    let base = two_blocks(&dev).await;
+    assert_eq!(send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-1")).await.status, 200);
+    assert_eq!(send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-2")).await.status, 200);
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    dev.with(|i| i.list_fails = true);
+    let base = two_blocks(&dev).await;
+    assert_eq!(send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-2")).await.status, 200);
+}
+
+#[tokio::test]
+async fn a_model_of_the_wrong_kind_is_refused_and_the_operator_has_the_last_word() {
+    let ocr = ("vendor/ocr-1", "Image-to-Text");
+    let dev = device(&[CHAT, EMBED, ocr, ("vendor/odd-1", ""), ("vendor/asr-1", "ASR")], &[]).await;
+    let base = two_blocks(&dev).await;
+    let chat = |m: &'static str| send(&base, "/device-a/v1/chat/completions", ask(m));
+
+    let r = chat("vendor/embed-1").await;
+    assert_eq!((r.status, r.code()), (400, "model_wrong_kind"), "{}", r.body);
+    assert_eq!(r.message(), "\"vendor/embed-1\" makes embeddings. It cannot chat.");
+    assert_eq!(chat("vendor/asr-1").await.message(), "\"vendor/asr-1\" is a model of the kind \"ASR\". It cannot chat.");
+    let r = send(&base, "/device-a/v1/embeddings", json!({"model": "vendor/chat-1", "input": "x"})).await;
+    assert_eq!((r.status, r.code()), (400, "model_wrong_kind"), "{}", r.body);
+    assert_eq!(r.message(), "\"vendor/chat-1\" is a model of the kind \"Text Generation\". It cannot make embeddings.");
+    let r = send(&base, "/device-a/v1/images/generations", json!({"model": "vendor/chat-1", "prompt": "x"})).await;
+    assert_eq!(r.message(), "\"vendor/chat-1\" is a model of the kind \"Text Generation\". It cannot make pictures.");
+    assert!(dev.served().is_empty() && dev.with(|i| i.started.is_empty()));
+
+    // No kind, or one that may well do it: the device decides.
+    assert_eq!(chat("vendor/odd-1").await.status, 200);
+    assert_eq!(chat("vendor/ocr-1").await.status, 200);
+
+    let caps = "[inferencers.device-a.capabilities]\nchat = [\"vendor/embed-1\"]\n";
+    let base = router_with(&block("device-a", &dev, caps)).await;
+    assert_eq!(send(&base, "/device-a/v1/chat/completions", ask("vendor/embed-1")).await.status, 200);
+}
+
+#[tokio::test]
+async fn default_is_a_loaded_chat_model_and_nothing_else() {
+    // `a-…` sorts first: the alphabet must not be what decides.
+    let models = [CHAT, ("vendor/chat-2", "Image-Text-to-Text"), ("a/ocr-1", "Image-to-Text"), ("a/decide-1", "Text Classification"), ("a/odd-1", "")];
+    for (running, want) in [
+        (vec!["a/ocr-1", "a/decide-1", "vendor/chat-2"], "vendor/chat-2"),
+        (vec!["a/ocr-1", "a/decide-1"], "vendor/chat-1"),   // none loaded: the favourite is
+        (vec!["vendor/chat-1", "vendor/chat-2"], "vendor/chat-1"),
+        (vec!["a/odd-1"], "a/odd-1"),                       // the device gives no kind: as before
+    ] {
+        let dev = device(&models, &running).await;
+        let base = two_blocks(&dev).await;
+        let r = send(&base, "/device-a/v1/chat/completions", ask("default")).await;
+        assert_eq!((r.status, dev.last_model().as_str()), (200, want), "loaded {running:?}: {}", r.body);
+        assert_eq!(r.headers["x-woollama-model"], want);
+    }
+}
