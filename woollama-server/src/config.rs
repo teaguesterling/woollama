@@ -987,6 +987,21 @@ fn is_encrypted_or_local(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_may_not_take_a_name_that_woollama_uses() {
+        let names = |t: &str, fabric| parse_blocks(&toml::from_str(t).unwrap(), fabric);
+        let ok = "[inferencers.device-b]\nbase_url='x'\n[inferencers.device-a]\nbase_url='x'\n";
+        assert_eq!(names(ok, false).unwrap(), ["device-a", "device-b"]);
+        assert_eq!(names("", false).unwrap(), Vec::<String>::new());
+        for n in ["v1", "w1", "mcp", "tiiny", "woollama"] {
+            let e = names(&format!("[inferencers.{n}]\nbase_url='x'\n"), false).unwrap_err();
+            assert!(e.contains(&format!("[inferencers.{n}]")), "{e}");
+        }
+        let f = "[inferencers.fabric]\nbase_url='x'\n";
+        assert!(names(f, true).is_err(), "fabric's proxy is mounted at /fabric");
+        assert!(names(f, false).is_ok());
+    }
     use serde_json::json;
 
     fn recipe(system: &str) -> Recipe {

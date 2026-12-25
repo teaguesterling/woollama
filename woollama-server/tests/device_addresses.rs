@@ -1,0 +1,345 @@
+//! `/<name>/v1/...`: an address for each configured inferencer, with the backend's real model ids.
+//!
+//! The property that matters most is that an address is NOT a second way into a device. It must
+//! share the pool and the gate with `/v1` + `<name>/<model>`, because overlapping requests are what
+//! wedges a one-request-at-a-time device.
+//!
+//! `WOOLLAMA_CONFIG_DIR` is process-global, so `ENV` is held while a router reads its config.
+
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::StreamExt;
+use serde_json::{json, Value};
+
+static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Default)]
+struct Inner {
+    /// Rows of `GET /api/v1/models/`: id and the device's own word for the kind of model.
+    installed: Vec<(String, Option<String>)>,
+    running: BTreeSet<String>,
+    started: Vec<String>,
+    /// (endpoint, model) of every request that reached the backend.
+    served: Vec<(String, String)>,
+    in_flight: u32,
+    max_in_flight: u32,
+    list_reads: u32,
+    list_fails: bool,
+    /// `start` is accepted, and the model never becomes `running`.
+    start_hangs: bool,
+    hold: Duration,
+}
+
+#[derive(Clone)]
+struct Device {
+    inner: Arc<Mutex<Inner>>,
+    url: String,
+}
+
+impl Device {
+    fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
+        f(&mut self.inner.lock().unwrap())
+    }
+    fn served(&self) -> Vec<(String, String)> {
+        self.with(|i| i.served.clone())
+    }
+    fn last_model(&self) -> String {
+        self.served().last().expect("no request reached the backend").1.clone()
+    }
+}
+
+type Shared = Arc<Mutex<Inner>>;
+
+async fn models_get(State(st): State<Shared>, Path(rest): Path<String>) -> Response {
+    let i = st.lock().unwrap();
+    if rest != "running" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let ids: Vec<&String> = i.running.iter().collect();
+    let detail: Vec<Value> = ids.iter().map(|id| json!({"model_id": id, "status": "running"})).collect();
+    Json(json!({"running": ids, "instances": {"running": detail}})).into_response()
+}
+
+async fn models_list(State(st): State<Shared>) -> Response {
+    let mut i = st.lock().unwrap();
+    i.list_reads += 1;
+    if i.list_fails {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let rows: Vec<Value> = i
+        .installed
+        .iter()
+        .map(|(id, kind)| match kind {
+            Some(k) => json!({"model_id": id, "type": k}),
+            None => json!({"model_id": id}),
+        })
+        .collect();
+    Json(json!(rows)).into_response()
+}
+
+async fn models_post(State(st): State<Shared>, Path(rest): Path<String>) -> Response {
+    let mut i = st.lock().unwrap();
+    if let Some(id) = rest.strip_suffix("/start") {
+        i.started.push(id.to_string());
+        if !i.start_hangs {
+            i.running.insert(id.to_string());
+        }
+    } else if let Some(id) = rest.strip_suffix("/stop") {
+        i.running.remove(id);
+    } else {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    Json(json!({"ok": true})).into_response()
+}
+
+/// Leaves the count when the request ends OR when the response body is dropped.
+struct InFlight(Shared);
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().in_flight -= 1;
+    }
+}
+
+async fn serve(st: Shared, endpoint: &str, body: Value) -> Response {
+    let model = body["model"].as_str().unwrap_or("").to_string();
+    let hold = {
+        let mut i = st.lock().unwrap();
+        i.served.push((endpoint.to_string(), model.clone()));
+        i.in_flight += 1;
+        i.max_in_flight = i.max_in_flight.max(i.in_flight);
+        i.hold
+    };
+    let guard = InFlight(st.clone());
+    if body["stream"] == true {
+        // One event, then silence: only a client that goes away ends it.
+        let first = futures::stream::once(async { Ok::<_, std::io::Error>("data: {\"n\":1}\n\n".to_string()) });
+        let rest = futures::stream::unfold(guard, |g| async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Some((Ok(": still here\n\n".to_string()), g))
+        });
+        return ([("content-type", "text/event-stream")], Body::from_stream(first.chain(rest))).into_response();
+    }
+    tokio::time::sleep(hold).await;
+    drop(guard);
+    Json(json!({"model": model, "choices": [{"message": {"role": "assistant", "content": "ok"}}]})).into_response()
+}
+
+async fn chat(State(st): State<Shared>, Json(b): Json<Value>) -> Response {
+    serve(st, "chat", b).await
+}
+async fn embed(State(st): State<Shared>, Json(b): Json<Value>) -> Response {
+    serve(st, "embeddings", b).await
+}
+async fn image(State(st): State<Shared>, Json(b): Json<Value>) -> Response {
+    serve(st, "images", b).await
+}
+async fn catalog(State(st): State<Shared>) -> Response {
+    let i = st.lock().unwrap();
+    let rows: Vec<Value> = i.installed.iter().map(|(id, _)| json!({"id": id})).collect();
+    Json(json!({"data": rows})).into_response()
+}
+
+async fn spawn(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A device with `installed` models, of which `running` are loaded.
+async fn device(installed: &[(&str, &str)], running: &[&str]) -> Device {
+    let inner = Arc::new(Mutex::new(Inner {
+        installed: installed
+            .iter()
+            .map(|(id, k)| (id.to_string(), (!k.is_empty()).then(|| k.to_string())))
+            .collect(),
+        running: running.iter().map(|s| s.to_string()).collect(),
+        hold: Duration::from_millis(200),
+        ..Default::default()
+    }));
+    let app = Router::new()
+        .route("/api/v1/models/", get(models_list))
+        .route("/api/v1/models/{*rest}", get(models_get).post(models_post))
+        .route("/v1/models", get(catalog))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/embeddings", post(embed))
+        .route("/v1/images/generations", post(image))
+        .with_state(inner.clone());
+    Device { inner, url: spawn(app).await }
+}
+
+const CHAT: (&str, &str) = ("vendor/chat-1", "Text Generation");
+const EMBED: (&str, &str) = ("vendor/embed-1", "Text Embedding");
+
+fn block(name: &str, dev: &Device, more: &str) -> String {
+    format!("[inferencers.{name}]\nbase_url = \"{u}/v1\"\nmanagement_url = \"{u}\"\n{more}\n", u = dev.url)
+}
+
+async fn router_with(inferencers: &str) -> String {
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::write(cfg.path().join("recipes.toml"), "").unwrap();
+    std::fs::write(cfg.path().join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    std::fs::write(cfg.path().join("inferencers.toml"), inferencers).unwrap();
+    let state = {
+        let _env = ENV.lock().await;
+        std::env::set_var("WOOLLAMA_CONFIG_DIR", cfg.path());
+        woollama_server::build_state().await
+    };
+    spawn(woollama_server::router(Arc::new(state))).await
+}
+
+/// `device-a` (a device, with a favourite) and `plain` (no management address).
+async fn two_blocks(dev: &Device) -> String {
+    let plain = format!("[inferencers.plain]\nbase_url = \"{}/v1\"\ndiscover = true\n", dev.url);
+    router_with(&(block("device-a", dev, "virtual = { default = \"vendor/chat-1\" }") + &plain)).await
+}
+
+struct Reply {
+    status: u16,
+    headers: reqwest::header::HeaderMap,
+    body: Value,
+}
+impl Reply {
+    async fn of(r: reqwest::Response) -> Reply {
+        let (status, headers) = (r.status().as_u16(), r.headers().clone());
+        let text = r.text().await.unwrap();
+        Reply { status, headers, body: serde_json::from_str(&text).unwrap_or(Value::String(text)) }
+    }
+    fn code(&self) -> &str {
+        self.body["error"]["code"].as_str().unwrap_or("-")
+    }
+    fn message(&self) -> &str {
+        self.body["error"]["message"].as_str().unwrap_or("-")
+    }
+}
+
+async fn send(base: &str, path: &str, body: Value) -> Reply {
+    Reply::of(reqwest::Client::new().post(format!("{base}{path}")).json(&body).send().await.unwrap()).await
+}
+async fn fetch(base: &str, path: &str) -> Reply {
+    Reply::of(reqwest::get(format!("{base}{path}")).await.unwrap()).await
+}
+fn ask(model: &str) -> Value {
+    json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+// --- the address ---------------------------------------------------------------
+
+#[tokio::test]
+async fn a_real_model_name_works_at_the_devices_own_address() {
+    let dev = device(&[CHAT, EMBED], &["vendor/chat-1"]).await;
+    let base = two_blocks(&dev).await;
+
+    let r = send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-1")).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.headers["x-woollama-route"], "device-a");
+    assert_eq!(r.headers["x-woollama-model"], "vendor/chat-1");
+    assert_eq!(dev.last_model(), "vendor/chat-1", "the backend must see its own id, with no prefix");
+
+    let r = send(&base, "/device-a/v1/chat/completions", ask("default")).await;
+    assert_eq!((r.status, dev.last_model().as_str()), (200, "vendor/chat-1"));
+
+    // Someone who still types the old form gets what they meant.
+    let r = send(&base, "/device-a/v1/chat/completions", ask("device-a/vendor/chat-1")).await;
+    assert_eq!((r.status, dev.last_model().as_str()), (200, "vendor/chat-1"), "{}", r.body);
+
+    let r = send(&base, "/device-a/v1/embeddings", json!({"model": "vendor/embed-1", "input": "x"})).await;
+    assert_eq!((r.status, dev.last_model().as_str()), (200, "vendor/embed-1"), "{}", r.body);
+
+    // A block with no management address has an address too.
+    let r = send(&base, "/plain/v1/chat/completions", ask("vendor/chat-1")).await;
+    assert_eq!((r.status, dev.last_model().as_str()), (200, "vendor/chat-1"), "{}", r.body);
+
+    // And the old form at the old address still works.
+    let r = send(&base, "/v1/chat/completions", ask("device-a/vendor/chat-1")).await;
+    assert_eq!((r.status, dev.last_model().as_str()), (200, "vendor/chat-1"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn the_address_and_v1_never_put_two_requests_on_one_device() {
+    let dev = device(&[CHAT, EMBED], &["vendor/chat-1", "vendor/embed-1"]).await;
+    let base = two_blocks(&dev).await;
+    let (a, b, c) = tokio::join!(
+        send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-1")),
+        send(&base, "/v1/chat/completions", ask("device-a/vendor/chat-1")),
+        send(&base, "/device-a/v1/embeddings", json!({"model": "vendor/embed-1", "input": "x"})),
+    );
+    assert_eq!((a.status, b.status, c.status), (200, 200, 200));
+    assert_eq!(dev.served().len(), 3);
+    assert_eq!(dev.with(|i| i.max_in_flight), 1, "an address must share the device's queue");
+}
+
+#[tokio::test]
+async fn a_stream_that_the_client_drops_frees_the_device() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    let base = two_blocks(&dev).await;
+    let mut body = ask("vendor/chat-1");
+    body["stream"] = json!(true);
+    let r = reqwest::Client::new()
+        .post(format!("{base}/device-a/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let mut s = r.bytes_stream();
+    assert!(s.next().await.unwrap().unwrap().starts_with(b"data:"));
+    drop(s);
+    let started = Instant::now();
+    let r = send(&base, "/device-a/v1/chat/completions", ask("vendor/chat-1")).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn an_unknown_address_says_which_ones_exist() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    let base = two_blocks(&dev).await;
+    for path in ["/device-z/v1/chat/completions", "/device-z/v1/anything/else"] {
+        for r in [send(&base, path, ask("x")).await, fetch(&base, path).await] {
+            assert_eq!((r.status, r.code()), (404, "unknown_device"), "{path}: {}", r.body);
+            assert!(r.message().contains("\"device-z\""), "{}", r.message());
+            assert!(r.message().contains("device-a, plain"), "{}", r.message());
+        }
+    }
+    // A provider that is built in, and that nobody wrote a block for, has no address: a request
+    // must not reach a paid service that the operator never named.
+    let r = send(&base, "/openai/v1/chat/completions", ask("x")).await;
+    assert_eq!((r.status, r.code()), (404, "unknown_device"), "{}", r.body);
+    // A known device, a path that is not served there.
+    let r = send(&base, "/device-a/v1/responses", json!({"model": "vendor/chat-1", "input": "x"})).await;
+    assert_eq!((r.status, r.code()), (404, "unknown_path"), "{}", r.body);
+    assert!(dev.served().is_empty());
+}
+
+#[tokio::test]
+async fn a_request_with_no_usable_model_is_a_400_and_reaches_no_device() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    let base = two_blocks(&dev).await;
+    for body in [json!({}), json!({"model": ""}), json!({"model": 7}), json!({"model": "device-a/"}), json!([]), json!("x")] {
+        for path in ["chat/completions", "embeddings", "images/generations", "messages"] {
+            let r = send(&base, &format!("/device-a/v1/{path}"), body.clone()).await;
+            assert_eq!(r.status, 400, "{path} {body}: {}", r.body);
+        }
+    }
+    assert!(dev.served().is_empty() && dev.with(|i| i.started.is_empty()));
+}
+
+#[tokio::test]
+async fn messages_keeps_the_anthropic_error_form() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    let base = two_blocks(&dev).await;
+    for (path, status) in [("/device-a/v1/messages", 400), ("/device-z/v1/messages", 404)] {
+        let r = send(&base, path, ask("vendor/chat-1")).await;
+        assert_eq!((r.status, &r.body["type"]), (status, &json!("error")), "{path}: {}", r.body);
+        assert!(r.body["error"]["message"].is_string(), "{}", r.body);
+    }
+}
