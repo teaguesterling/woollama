@@ -181,7 +181,7 @@ async fn gate_queue_max_saturated_is_backpressure() {
     match gate.enter("A").await {
         Err(PoolError::Backpressure(_)) => {}
         Ok(_) => panic!("expected Backpressure, got Ok(Slot)"),
-        Err(PoolError::Device(msg)) => panic!("expected Backpressure, got Device({msg})"),
+        Err(e @ (PoolError::Device(_) | PoolError::Unreachable(_) | PoolError::LoadTimeout { .. })) => panic!("expected Backpressure, got {e:?}"),
         // `Gate::enter` must convert this internally; leaking it would 503 with no
         // Retry-After budget and hide a missed conversion (#39).
         Err(PoolError::SwapBlocked) => panic!("SwapBlocked escaped Gate::enter"),
@@ -217,7 +217,7 @@ async fn gate_queue_timeout_is_backpressure() {
     match gate.enter("A").await {
         Err(PoolError::Backpressure(_)) => {}
         Ok(_) => panic!("expected Backpressure, got Ok(Slot)"),
-        Err(PoolError::Device(msg)) => panic!("expected Backpressure, got Device({msg})"),
+        Err(e @ (PoolError::Device(_) | PoolError::Unreachable(_) | PoolError::LoadTimeout { .. })) => panic!("expected Backpressure, got {e:?}"),
         // `Gate::enter` must convert this internally; leaking it would 503 with no
         // Retry-After budget and hide a missed conversion (#39).
         Err(PoolError::SwapBlocked) => panic!("SwapBlocked escaped Gate::enter"),
@@ -274,7 +274,7 @@ async fn gate_protects_serving_model_from_eviction() {
     match gate.enter("C").await {
         Err(PoolError::Backpressure(_)) => {}
         Ok(_) => panic!("expected Backpressure, got Ok(Slot)"),
-        Err(PoolError::Device(msg)) => panic!("expected Backpressure, got Device({msg})"),
+        Err(e @ (PoolError::Device(_) | PoolError::Unreachable(_) | PoolError::LoadTimeout { .. })) => panic!("expected Backpressure, got {e:?}"),
         // `Gate::enter` must convert this internally; leaking it would 503 with no
         // Retry-After budget and hide a missed conversion (#39).
         Err(PoolError::SwapBlocked) => panic!("SwapBlocked escaped Gate::enter"),
