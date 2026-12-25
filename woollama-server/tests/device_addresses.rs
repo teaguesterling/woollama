@@ -200,8 +200,12 @@ async fn router_with(inferencers: &str) -> String {
 
 /// `env` is set only while the router is built: that is when it is read.
 async fn router_env(inferencers: &str, env: &[(&str, &str)]) -> String {
+    router_recipes(inferencers, "", env).await
+}
+
+async fn router_recipes(inferencers: &str, recipes: &str, env: &[(&str, &str)]) -> String {
     let cfg = tempfile::tempdir().unwrap();
-    std::fs::write(cfg.path().join("recipes.toml"), "").unwrap();
+    std::fs::write(cfg.path().join("recipes.toml"), recipes).unwrap();
     std::fs::write(cfg.path().join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
     std::fs::write(cfg.path().join("inferencers.toml"), inferencers).unwrap();
     let state = {
@@ -675,4 +679,38 @@ async fn status_answers_in_a_second_whatever_the_device_does() {
     let r = fetch(&base, "/plain/v1/status").await;
     assert_eq!((r.status, r.body), (200, json!({"name": "plain", "reachable": true})));
     assert!(dev.with(|i| i.started.is_empty()));
+}
+
+#[tokio::test]
+async fn a_blocked_model_is_blocked_on_every_way_in() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    let recipes = "[recipes.r]\ninferencer = \"device-a/vendor/chat-1\"\nsystem = \"s\"\ntools = []\n";
+    let base = router_recipes(&block("device-a", &dev, "blocked = { \"vendor/chat-1\" = \"too slow\" }"), recipes, &[]).await;
+    for model in ["device-a/vendor/chat-1", "woollama/r"] {
+        for stream in [false, true] {
+            let mut chat = ask(model);
+            chat["stream"] = json!(stream);
+            for (path, body) in [("/v1/chat/completions", chat), ("/v1/responses", json!({"model": model, "input": "x", "stream": stream}))] {
+                let r = send(&base, path, body).await;
+                assert_eq!((r.status, r.code()), (400, "model_blocked"), "{path} {model} stream={stream}: {}", r.body);
+            }
+        }
+        let r = send(&base, "/v1/responses", json!({"model": model, "input": "x", "store": true})).await;
+        assert_eq!((r.status, r.code()), (400, "model_blocked"), "stateful {model}: {}", r.body);
+    }
+    assert!(dev.served().is_empty(), "{:?}", dev.served());
+}
+
+#[tokio::test]
+async fn the_check_is_about_the_name_that_is_sent_on() {
+    // Embeddings and pictures send a name on as it is: aliases are for chat. So the name itself is
+    // what must be allowed, and not the model that a chat request would mean by it.
+    let dev = device(&[EMBED, ("vendor/bad-1", "Text Embedding")], &["vendor/embed-1", "vendor/bad-1"]).await;
+    let more = "virtual = { \"vendor/bad-1\" = \"vendor/embed-1\", fast = \"vendor/embed-1\" }\nblocked = { \"vendor/bad-1\" = \"wrong numbers\" }";
+    let base = router_with(&block("device-a", &dev, more)).await;
+    for (model, status, code) in [("vendor/bad-1", 400, "model_blocked"), ("fast", 404, "model_not_installed")] {
+        let r = send(&base, "/device-a/v1/embeddings", json!({"model": model, "input": "x"})).await;
+        assert_eq!((r.status, r.code()), (status, code), "{model}: {}", r.body);
+    }
+    assert!(dev.served().is_empty(), "{:?}", dev.served());
 }
