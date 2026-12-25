@@ -498,7 +498,10 @@ curl http://127.0.0.1:<port>/device/v1/chat/completions \
 
 - An address is a second name, not a second way in. A request there and a request at `/v1` share one
   queue, so `parallel` holds over both.
-- `default` and the aliases in `virtual` work for a chat. `<name>/<model>` is accepted too.
+- `default` and the aliases in `virtual` work for a chat.
+- `<name>/<model>` is accepted too, and `<name>/` is removed. An id that the backend lists with that
+  start, such as `openrouter/auto` in a block `openrouter`, is kept. For a block with no `models` and no
+  `discover`, woollama cannot know: write `openrouter/openrouter/auto`.
 - `/v1` and `<name>/<model>` keep working. `/v1/responses` and recipes have no such address.
 - A built-in provider has an address only if it has a block in this file.
 - A block may not be called `v1`, `w1`, `mcp`, `tiiny` or `woollama`, and not `fabric` when a fabric
@@ -523,10 +526,10 @@ These errors carry a stable `error.code`. On `/v1/messages` they have the Anthro
 | 400 | `model_blocked` | The operator blocks it. The message has the reason |
 | 503 | `device_busy` | The queue is full or the wait was too long. `Retry-After` is set |
 | 503 | `model_loading` | The load took longer than `load_timeout` and goes on. `Retry-After: 30` |
-| 502 | `device_unreachable` | Nothing answered |
+| 502 | `device_unreachable` | Nothing answered. For an inferencer that is no device, the message has the cause |
 | 502 | `device_error` | The device answered with a failure, or woollama has no key to ask it with |
 
-A model is refused only when woollama is sure. With no list, or a model whose kind the device does not
+A model is refused as not installed only with a list that woollama read after the request came in. With no list, or a model whose kind the device does not
 give, the request goes to the device.
 
 #### Blocking a model

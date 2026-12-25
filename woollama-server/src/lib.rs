@@ -595,6 +595,9 @@ enum ForwardFailure {
     /// Nothing accepted the connection. As `ConnectionFailed` for the pool; for the caller it is
     /// plainer: there is nobody there.
     Refused(String),
+    /// The connection never opened in the time we give it. The caller reads the same as for
+    /// `Refused`. The pool does not: a slow network says nothing about the model.
+    NeverOpened(String),
     /// The connection did not work — reset, refused, closed mid-response. This is what a model
     /// instance being torn down looks like from here, so the pool must stop believing it is
     /// resident (#48).
@@ -610,11 +613,17 @@ impl ForwardFailure {
         matches!(self, ForwardFailure::ConnectionFailed(_) | ForwardFailure::Refused(_))
     }
 
-    fn into_response(self, name: &str) -> Response {
+    fn into_response(self, inf: &engine::Inferencer) -> Response {
+        let name = &inf.name;
         match self {
-            ForwardFailure::Refused(why) => {
+            ForwardFailure::Refused(why) | ForwardFailure::NeverOpened(why) => {
                 eprintln!("{}", no_answer_line(name, &why));
-                unreachable_response(name)
+                // A device on the operator's own network is on or off. Elsewhere it may be DNS, TLS
+                // or a proxy, and the caller may not see our log.
+                if tiiny::is_device(inf) {
+                    return unreachable_response(name);
+                }
+                coded(StatusCode::BAD_GATEWAY, "device_unreachable", format!("{name} did not answer: {why}."), "server_error")
             }
             ForwardFailure::ConnectionFailed(m) | ForwardFailure::Inconclusive(m) => {
                 coded(StatusCode::BAD_GATEWAY, "device_error", m, "server_error")
@@ -666,6 +675,15 @@ async fn forward_post_stream(
     send_classified(client, url, body, headers, &limit).await
 }
 
+/// The innermost reason. The outer ones only say "error sending request", with the URL.
+fn root_cause(e: &dyn std::error::Error) -> String {
+    let mut e = e;
+    while let Some(inner) = e.source() {
+        e = inner;
+    }
+    e.to_string()
+}
+
 /// `limit` names the timeout this client enforces, for the message a timeout produces. Without
 /// it the client sees reqwest's "error sending request for url (...)", which reads like a backend
 /// failure, and retries the same long request into the same wall.
@@ -687,12 +705,14 @@ async fn send_classified(
         }
     }
     rb.send().await.map_err(|e| {
-        if e.is_timeout() {
+        if e.is_timeout() && e.is_connect() {
+            ForwardFailure::NeverOpened(format!("no connection within woollama's {limit}"))
+        } else if e.is_timeout() {
             ForwardFailure::Inconclusive(format!(
                 "woollama: no answer from {url} within woollama's {limit}; the backend may still be working"
             ))
         } else if e.is_connect() {
-            ForwardFailure::Refused(e.to_string())
+            ForwardFailure::Refused(root_cause(&e))
         } else {
             ForwardFailure::ConnectionFailed(e.to_string())
         }
@@ -1184,7 +1204,7 @@ async fn native_stream(
     let req = ollama_native::to_native_request(fwd);
     let resp = match forward_post_stream(url, &req, headers).await {
         Ok(r) => r,
-        Err(e) => return e.into_response(&inf.name),
+        Err(e) => return e.into_response(inf),
     };
     if !resp.status().is_success() {
         return relay_json(resp).await;
@@ -1464,7 +1484,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
         }
         // No list in the config: the device itself says what it has.
         if inf.models.is_empty() {
-            if let Some(list) = state.installed.get(&inf).await {
+            if let Ok(list) = state.installed.get(&inf).await {
                 ids.extend(list.models.into_iter().map(|m| m.id));
             }
         }
@@ -1567,7 +1587,7 @@ async fn loaded_now(state: &AppState, name: &str) -> Option<std::collections::Ha
 async fn block_models(state: &AppState, inf: &engine::Inferencer) -> Response {
     let name = &inf.name;
     let (models, current) = if tiiny::is_device(inf) {
-        match state.installed.get_or_why(inf).await {
+        match state.installed.get(inf).await {
             Ok(list) => (list.models, list.current),
             Err(f) if f.answered == Some(false) => return unreachable_response(name),
             Err(f) => {
@@ -1639,6 +1659,18 @@ async fn block_status(state: &AppState, inf: &engine::Inferencer) -> Response {
         out["error"] = json!(e);
     }
     Json(out).into_response()
+}
+
+/// Does this place have a model with exactly this id? `false` also when nobody can tell.
+pub(crate) async fn has_model(state: &AppState, inf: &engine::Inferencer, id: &str) -> bool {
+    if inf.models.iter().any(|m| m == id) {
+        return true;
+    }
+    if tiiny::is_device(inf) {
+        return state.installed.known(inf).await.is_some_and(|l| l.find(id).is_some());
+    }
+    let found = tokio::time::timeout(Duration::from_secs(2), discover_models(inf));
+    inf.discover && found.await.is_ok_and(|r| r.is_ok_and(|ids| ids.iter().any(|m| m == id)))
 }
 
 /// Live-query a provider's own `/v1/models`, filtered by its `model_patterns` (empty =
@@ -2014,13 +2046,13 @@ async fn messages_create_inner(
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
     if stream {
-        return passthrough_stream_to(target_url, &inf.name, &fwd, &headers).await;
+        return passthrough_stream_to(target_url, &inf, &fwd, &headers).await;
     }
 
     fwd["stream"] = json!(false);
     match forward_post(target_url, &fwd, &headers, 180).await {
         Ok(resp) => relay_json(resp).await,
-        Err(e) => e.into_response(&inf.name),
+        Err(e) => e.into_response(&inf),
     }
 }
 
@@ -2125,7 +2157,7 @@ async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
     fwd["stream"] = json!(false);
     match forward_post(inf.chat_url(), &fwd, &headers, 180).await {
         Ok(resp) => relay_json(resp).await,
-        Err(e) => e.into_response(&inf.name),
+        Err(e) => e.into_response(&inf),
     }
 }
 
@@ -2185,7 +2217,7 @@ async fn images_generations(State(state): State<Arc<AppState>>, Json(body): Json
             if let (true, Some((manager, _))) = (e.model_may_be_gone(), pool) {
                 manager.mark_needs_reload(&bare);
             }
-            e.into_response(&inf.name)
+            e.into_response(&inf)
         }
     }
 }
@@ -2271,7 +2303,7 @@ async fn embeddings_inner(state: Arc<AppState>, body: Value) -> Response {
             if let (true, Some((manager, _))) = (e.model_may_be_gone(), pool) {
                 manager.mark_needs_reload(&bare);
             }
-            e.into_response(&inf.name)
+            e.into_response(&inf)
         }
     }
 }
@@ -2286,7 +2318,7 @@ async fn passthrough_native(
     let req = ollama_native::to_native_request(fwd);
     let resp = match forward_post(url, &req, headers, 600).await {
         Ok(r) => r,
-        Err(e) => return e.into_response(&inf.name),
+        Err(e) => return e.into_response(inf),
     };
     if !resp.status().is_success() {
         return relay_json(resp).await;
@@ -2302,23 +2334,23 @@ async fn passthrough_stream(
     fwd: &Value,
     headers: &HashMap<String, String>,
 ) -> Response {
-    passthrough_stream_to(inf.chat_url(), &inf.name, fwd, headers).await
+    passthrough_stream_to(inf.chat_url(), inf, fwd, headers).await
 }
 
 async fn passthrough_stream_to(
     url: String,
-    inf_name: &str,
+    inf: &engine::Inferencer,
     fwd: &Value,
     headers: &HashMap<String, String>,
 ) -> Response {
     let resp = match forward_post_stream(url, fwd, headers).await {
         Ok(r) => r,
-        Err(e) => return e.into_response(inf_name),
+        Err(e) => return e.into_response(inf),
     };
     if !resp.status().is_success() {
         return relay_json(resp).await;
     }
-    let label = format!("{inf_name}/{}", fwd["model"].as_str().unwrap_or(""));
+    let label = format!("{}/{}", inf.name, fwd["model"].as_str().unwrap_or(""));
     relay_sse(resp, label, ())
 }
 
@@ -2369,14 +2401,16 @@ async fn refuse_model(state: &AppState, inf: &engine::Inferencer, bare: &str, ca
         return Some(engine_err_response(e));
     }
 
-    let mut list = state.installed.get(inf).await;
-    if list.as_ref().is_some_and(|l| l.find(model).is_none()) {
-        list = state.installed.read(inf, installed::SURE_AGE).await.ok();
+    let arrived = std::time::Instant::now();
+    let loaded = || state.pools.get(name).is_some_and(|(m, _)| m.snapshot().iter().any(|l| l == model));
+    let mut list = state.installed.known(inf).await;
+    // Only a list that is younger than this request may say no: somebody may have just installed it.
+    if list.as_ref().is_some_and(|l| l.find(model).is_none()) && !loaded() {
+        list = state.installed.read(inf, Some(arrived)).await.ok();
     }
     let found = list.as_ref().and_then(|l| l.find(model));
     // An empty list says nothing: a device that is starting sends one.
     let sure = list.as_ref().is_some_and(|l| l.current && !l.models.is_empty());
-    let loaded = || state.pools.get(name).is_some_and(|(m, _)| m.snapshot().iter().any(|l| l == model));
     if found.is_none() && sure && !loaded() {
         let hint = match installed_elsewhere(state, inf, model).await {
             e if e.is_empty() => format!("GET /{name}/v1/models lists what is."),
@@ -2412,7 +2446,7 @@ async fn refuse_model(state: &AppState, inf: &engine::Inferencer, bare: &str, ca
 async fn installed_elsewhere(state: &AppState, inf: &engine::Inferencer, model: &str) -> Vec<String> {
     let mut out = Vec::new();
     for other in state.blocks.iter().filter(|b| **b != inf.name).filter_map(|b| state.inferencers.resolve(b)) {
-        let has = state.installed.get(&other).await.is_some_and(|l| l.find(model).is_some());
+        let has = state.installed.get(&other).await.is_ok_and(|l| l.find(model).is_some());
         if has && blocked_reason(state, &other.name, model).is_none() {
             out.push(other.name.clone());
         }
@@ -2593,7 +2627,7 @@ async fn passthrough_pooled_to(
     let loaded = if bare == "default" {
         let caps = state.capabilities.get(&inf.name).cloned().unwrap_or_default();
         let mut residency = manager.residency().await;
-        let list = state.installed.get(inf).await;
+        let list = state.installed.known(inf).await;
         // For `default` a known kind must be one that chats, which is stricter than a request that
         // names its model: nobody asked for THIS model, so an OCR model that might answer is no answer.
         residency.models.retain(|m| {
@@ -2647,7 +2681,7 @@ async fn passthrough_pooled_to(
                     if e.model_may_be_gone() {
                         manager.mark_needs_reload(&real);
                     }
-                    return e.into_response(&inf.name);
+                    return e.into_response(inf);
                 }
             };
             if !resp.status().is_success() {
@@ -2671,7 +2705,7 @@ async fn passthrough_pooled_to(
                 if e.model_may_be_gone() {
                     manager.mark_needs_reload(&real);
                 }
-                e.into_response(&inf.name)
+                e.into_response(inf)
             }
         };
         // `slot` drops here (end of scope), after the dispatch has completed.

@@ -21,11 +21,14 @@ use crate::{coded, AppState};
 
 /// One catch-all route, so an unknown name gets the same answer for every method and path.
 pub(crate) fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/{name}/v1/{*rest}", any(serve))
+    // A client that was given only the base URL gets the same kind of answer.
+    let bare = |state, Path(name): Path<String>, req| serve(state, Path((name, String::new())), req);
+    Router::new().route("/{name}/v1", any(bare)).route("/{name}/v1/", any(bare)).route("/{name}/v1/{*rest}", any(serve))
 }
 
 async fn serve(State(state): State<Arc<AppState>>, Path((name, rest)): Path<(String, String)>, req: Request) -> Response {
-    let resp = dispatch(state, &name, &rest, req).await;
+    let rest = rest.trim_end_matches('/');
+    let resp = dispatch(state, &name, rest, req).await;
     // `/messages` answers in Anthropic's form, whoever refuses. A no-op on an answer that is already in it.
     if rest == "messages" { crate::to_anthropic_error(resp).await } else { resp }
 }
@@ -51,13 +54,18 @@ async fn dispatch(state: Arc<AppState>, name: &str, rest: &str, req: Request) ->
             "not_found",
         );
     }
+    let Some(inf) = state.inferencers.resolve(name) else { return crate::unreachable_response(name) };
     let headers = req.headers().clone();
     let mut body = match Json::<Value>::from_request(req, &state).await {
         Ok(Json(b)) => b,
         Err(e) => return e.into_response(),
     };
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
-    let bare = model.strip_prefix(name).and_then(|m| m.strip_prefix('/')).unwrap_or(model);
+    let bare = match model.strip_prefix(name).and_then(|m| m.strip_prefix('/')) {
+        // `<name>/<model>` is accepted too, but a backend can have a real id that starts so.
+        Some(cut) if cut.is_empty() || !crate::has_model(&state, &inf, model).await => cut,
+        _ => model,
+    };
     if bare.is_empty() {
         return coded(
             StatusCode::BAD_REQUEST,
