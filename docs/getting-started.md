@@ -112,6 +112,16 @@ r = c.chat.completions.create(
 )
 ```
 
+Each inferencer in your `inferencers.toml` also has [its own
+address](configuration.md#an-address-for-each-inferencer-namev1), where the model ids are the
+backend's own:
+
+```python
+d = openai.OpenAI(base_url="http://127.0.0.1:<port>/device/v1", api_key="x")
+d.models.list()                                   # what the device has installed
+d.chat.completions.create(model="vendor/chat-1", messages=[{"role": "user", "content": "Hi"}])
+```
+
 ### Stateful conversations (`/v1/responses`)
 
 The OpenAI **Responses** surface adds multi-turn state. woollama routes the

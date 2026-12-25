@@ -115,6 +115,9 @@ r = c.chat.completions.create(
     messages=[{"role": "user", "content": "Hi"}],
 )
 
+# Each configured inferencer also has its own address, with the backend's own model ids:
+#   OpenAI(base_url="http://127.0.0.1:<port>/device/v1")  ->  model="vendor/chat-1"
+
 # Pass-through also covers images and embeddings:
 img = c.images.generate(model="device/Z-Turbo", prompt="a small blue teapot")
 vec = c.embeddings.create(model="device/Embedder", input="hello world")
