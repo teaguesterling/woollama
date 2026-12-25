@@ -184,6 +184,11 @@ fn block(name: &str, dev: &Device, more: &str) -> String {
 }
 
 async fn router_with(inferencers: &str) -> String {
+    router_env(inferencers, &[]).await
+}
+
+/// `env` is set only while the router is built: that is when it is read.
+async fn router_env(inferencers: &str, env: &[(&str, &str)]) -> String {
     let cfg = tempfile::tempdir().unwrap();
     std::fs::write(cfg.path().join("recipes.toml"), "").unwrap();
     std::fs::write(cfg.path().join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
@@ -191,7 +196,10 @@ async fn router_with(inferencers: &str) -> String {
     let state = {
         let _env = ENV.lock().await;
         std::env::set_var("WOOLLAMA_CONFIG_DIR", cfg.path());
-        woollama_server::build_state().await
+        env.iter().for_each(|(k, v)| std::env::set_var(k, v));
+        let state = woollama_server::build_state().await;
+        env.iter().for_each(|(k, _)| std::env::remove_var(k));
+        state
     };
     spawn(woollama_server::router(Arc::new(state))).await
 }
@@ -342,4 +350,74 @@ async fn messages_keeps_the_anthropic_error_form() {
         assert_eq!((r.status, &r.body["type"]), (status, &json!("error")), "{path}: {}", r.body);
         assert!(r.body["error"]["message"].is_string(), "{}", r.body);
     }
+}
+
+// --- what is installed ---------------------------------------------------------
+
+fn ids(r: &Reply) -> Vec<&str> {
+    r.body["data"].as_array().unwrap_or_else(|| panic!("{}", r.body)).iter().map(|m| m["id"].as_str().unwrap()).collect()
+}
+fn entry<'a>(r: &'a Reply, id: &str) -> &'a Value {
+    r.body["data"].as_array().unwrap().iter().find(|m| m["id"] == id).unwrap_or_else(|| panic!("no {id} in {}", r.body))
+}
+
+#[tokio::test]
+async fn the_address_lists_what_the_device_has_installed() {
+    let dev = device(&[CHAT, EMBED, ("vendor/odd-1", "")], &["vendor/chat-1"]).await;
+    let base = two_blocks(&dev).await;
+    let r = fetch(&base, "/device-a/v1/models").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(ids(&r), ["default", "vendor/chat-1", "vendor/embed-1", "vendor/odd-1"]);
+    assert_eq!(
+        entry(&r, "vendor/chat-1"),
+        &json!({"id": "vendor/chat-1", "object": "model", "owned_by": "device-a", "kind": "Text Generation", "loaded": true})
+    );
+    assert_eq!(entry(&r, "vendor/embed-1")["loaded"], false);
+    assert!(entry(&r, "vendor/odd-1").get("kind").is_none(), "no kind means the device gave none");
+    fetch(&base, "/device-a/v1/models").await;
+    assert_eq!(dev.with(|i| i.list_reads), 1, "the list is kept for a minute");
+
+    // A block with no management address: the provider's own list, with its own ids.
+    let r = fetch(&base, "/plain/v1/models").await;
+    assert_eq!(ids(&r), ["vendor/chat-1", "vendor/embed-1", "vendor/odd-1"]);
+}
+
+#[tokio::test]
+async fn v1_models_shows_the_installed_models_of_a_block_with_no_list() {
+    let dev = device(&[CHAT, EMBED], &["vendor/chat-1"]).await;
+    let listed = block("listed", &dev, "models = [\"vendor/chat-1\"]");
+    let base = router_with(&(block("device-a", &dev, "") + &listed)).await;
+    let r = fetch(&base, "/v1/models").await;
+    let mine: Vec<&str> = ids(&r).into_iter().filter(|i| i.starts_with("device-a/")).collect();
+    assert_eq!(mine, ["device-a/vendor/chat-1", "device-a/vendor/embed-1"]);
+    assert!(entry(&r, "device-a/vendor/chat-1").get("undeclared").is_none(), "{}", r.body);
+    // A block with a list keeps its list.
+    let theirs: Vec<&str> = ids(&r).into_iter().filter(|i| i.starts_with("listed/")).collect();
+    assert_eq!(theirs, ["listed/vendor/chat-1"]);
+}
+
+#[tokio::test]
+async fn a_device_that_stops_answering_shows_its_last_list_and_says_so() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    let base = router_env(&block("device-a", &dev, "virtual = { default = \"vendor/chat-1\" }"), &[("WOOLLAMA_INSTALLED_TTL_MS", "0")]).await;
+    let r = fetch(&base, "/device-a/v1/models").await;
+    assert!(r.headers.get("x-woollama-stale").is_none());
+    dev.with(|i| i.list_fails = true);
+    let r = fetch(&base, "/device-a/v1/models").await;
+    assert_eq!((r.status, ids(&r)), (200, vec!["default", "vendor/chat-1"]));
+    assert_eq!(r.headers["x-woollama-stale"], "1");
+}
+
+#[tokio::test]
+async fn a_device_that_never_answered_is_asked_once_and_not_by_every_request() {
+    let dev = device(&[CHAT], &["vendor/chat-1"]).await;
+    dev.with(|i| i.list_fails = true);
+    let base = two_blocks(&dev).await;
+    for _ in 0..10 {
+        let r = fetch(&base, "/device-a/v1/models").await;
+        assert_eq!((r.status, r.code()), (502, "device_unreachable"), "{}", r.body);
+        assert_eq!(r.message(), "device-a did not answer.");
+    }
+    // Each request would otherwise wait out the timeout of a device that is switched off.
+    assert_eq!(dev.with(|i| i.list_reads), 1);
 }
