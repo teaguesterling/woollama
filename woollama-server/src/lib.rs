@@ -36,6 +36,7 @@ use engine::EngineError;
 pub mod auth;
 pub mod binding;
 mod claude_code;
+pub mod clients;
 mod config;
 mod conversations;
 mod device_addr;
@@ -91,7 +92,8 @@ pub fn fatal_config_error() -> Option<String> {
         return Some(e);
     }
     // A block with a name woollama uses itself would have an address that never answers.
-    if let Err(e) = config::load_blocks() {
+    // A broken clients.toml must not read as "no clients.toml": that would open what it closes.
+    if let Err(e) = config::load_blocks().and_then(|b| clients::load(&b)) {
         return Some(e);
     }
     if let Err(e) = engine::Registry::from_config() {
@@ -179,7 +181,20 @@ pub fn check_config() -> i32 {
             eprintln!("error: {e}");
             errors += 1;
         }
-        Ok(b) => println!("addresses: {}", b.iter().map(|n| format!("/{n}/v1")).collect::<Vec<_>>().join(", ")),
+        Ok(b) => {
+            println!("addresses: {}", b.iter().map(|n| format!("/{n}/v1")).collect::<Vec<_>>().join(", "));
+            match clients::load(&b) {
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    errors += 1;
+                }
+                Ok(Some(c)) => {
+                    let names: Vec<&str> = c.list.iter().map(|c| c.name.as_str()).collect();
+                    println!("clients.toml: {} key(s) ({})", names.len(), names.join(", "));
+                }
+                Ok(None) => {}
+            }
+        }
     }
 
     if errors == 0 {

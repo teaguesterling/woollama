@@ -1,0 +1,149 @@
+//! `clients.toml`: a key for each machine, app or person, and what that key may use.
+//!
+//! ```toml
+//! [clients.laptop]
+//! kind   = "host"                 # host, app or user: a label for the log
+//! sha256 = "<hash of the key>"    # `woollamad new-key laptop` prints both
+//! allow  = ["device-a"]           # blocks of inferencers.toml, or built-in providers
+//! ```
+//!
+//! The file holds hashes, so it can live in a repository. A plain SHA-256 is enough because a key is
+//! 32 random bytes: there is nothing to guess.
+
+use base64::Engine as _;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+pub const FILE: &str = "clients.toml";
+pub const KEY_PREFIX: &str = "wlk_";
+/// What the log calls a request with `WOOLLAMA_TOKEN`, so no client can have this name.
+pub const SHARED: &str = "shared";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Host,
+    App,
+    User,
+}
+
+#[derive(Clone, Debug)]
+pub struct Client {
+    pub name: String,
+    pub kind: Kind,
+    pub hash: [u8; 32],
+    pub allow: Vec<String>,
+    /// Also the paths that run local tools or show other callers' text.
+    pub full: bool,
+    /// Only the read-only device page.
+    pub page: bool,
+    /// How many requests may run or wait at the same time.
+    pub max_requests: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Clients {
+    pub list: Vec<Client>,
+    /// The hash of the file these came from, so a deploy can compare it with the file it wrote.
+    pub file_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    kind: Kind,
+    sha256: String,
+    allow: Vec<String>,
+    #[serde(default)]
+    full: bool,
+    #[serde(default)]
+    page: bool,
+    max_requests: Option<usize>,
+}
+
+impl Clients {
+    /// The client this key belongs to. Each hash is compared in constant time, and the loop does not
+    /// stop early.
+    pub fn find(&self, key: &str) -> Option<&Client> {
+        let hash: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        self.list.iter().fold(None, |found, c| if crate::auth::ct_eq(&c.hash, &hash) { Some(c) } else { found })
+    }
+}
+
+/// `None` when there is no file: then only `WOOLLAMA_TOKEN` and the loopback rule count.
+pub fn load(blocks: &[String]) -> Result<Option<Clients>, String> {
+    match std::fs::read_to_string(woollama_engine::config_dir().join(FILE)) {
+        Ok(text) => parse(&text, blocks).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{FILE}: {e}")),
+    }
+}
+
+pub fn parse(text: &str, blocks: &[String]) -> Result<Clients, String> {
+    // `message()`, not the whole error: that one quotes the line, and somebody may have put a key there.
+    let mut doc: toml::Table = toml::from_str(text).map_err(|e| format!("{FILE}: {}", e.message()))?;
+    let table = match doc.remove("clients") {
+        Some(toml::Value::Table(t)) if !t.is_empty() => t,
+        _ => return Err(format!("{FILE}: no [clients.<name>] in it")),
+    };
+    if let Some(other) = doc.keys().next() {
+        return Err(format!("{FILE}: [{other}] is not known; a key is [clients.<name>]"));
+    }
+    let mut list: Vec<Client> = Vec::new();
+    for (name, value) in table {
+        let bad = |why: String| format!("{FILE}: [clients.{name}] {why}");
+        check_name(&name).map_err(|why| format!("{FILE}: {why}"))?;
+        let e: Entry = value.try_into().map_err(|e: toml::de::Error| bad(e.message().to_string()))?;
+        let hash = unhex(&e.sha256).ok_or_else(|| bad("'sha256' must be 64 hex characters: the hash of the key, not the key".into()))?;
+        if let Some(twin) = list.iter().find(|c| c.hash == hash) {
+            return Err(bad(format!("has the same key as [clients.{}]", twin.name)));
+        }
+        if let Some(b) = e.allow.iter().find(|b| !blocks.contains(b) && woollama_engine::get_inferencer(b).is_none()) {
+            return Err(bad(format!("'allow' names {b:?}, which is not in inferencers.toml")));
+        }
+        if e.page && (e.full || !e.allow.is_empty()) {
+            return Err(bad("'page' opens only the device page: it needs allow = [] and no 'full'".into()));
+        }
+        if e.max_requests == Some(0) {
+            return Err(bad("'max_requests' must be 1 or more".into()));
+        }
+        list.push(Client { name, kind: e.kind, hash, allow: e.allow, full: e.full, page: e.page, max_requests: e.max_requests });
+    }
+    Ok(Clients { list, file_sha256: hex(&Sha256::digest(text.as_bytes())) })
+}
+
+/// The name goes into the log line, so it cannot hold a space or `=`.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let good = (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !good {
+        return Err(format!("{name:?} is not a good name: use 1 to 32 of A-Z a-z 0-9 - _"));
+    }
+    if name == SHARED {
+        return Err(format!("the name {SHARED:?} is taken: the log uses it for WOOLLAMA_TOKEN"));
+    }
+    Ok(())
+}
+
+/// A new key, and the block for `clients.toml` that holds its hash.
+pub fn new_key(name: &str) -> (String, String) {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).expect("the system gives random bytes");
+    let key = format!("{KEY_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw));
+    let hash = hex(&Sha256::digest(key.as_bytes()));
+    (key, format!("[clients.{name}]\nkind   = \"host\"\nsha256 = \"{hash}\"\nallow  = []\n"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}

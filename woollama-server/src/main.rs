@@ -26,6 +26,7 @@ async fn main() {
                  woollamad                 serve the OpenAI + MCP surfaces (loopback TCP + unix socket)\n  \
                  woollamad mcp             serve the MCP surface over stdio\n  \
                  woollamad check-config    validate config and exit non-zero on any problem\n  \
+                 woollamad new-key NAME    print a new client key, and its clients.toml block on stderr\n  \
                  woollamad --version       print the version\n\n\
                  Config lives in $WOOLLAMA_CONFIG_DIR (default $XDG_CONFIG_HOME/woollama).\n\
                  See https://woollama.readthedocs.io/",
@@ -34,6 +35,20 @@ async fn main() {
             return;
         }
         _ => {}
+    }
+
+    // `woollamad new-key NAME`: the key alone on stdout, so that a pipe takes only the key. It writes
+    // no file.
+    if arg1.as_deref() == Some("new-key") {
+        let name = std::env::args().nth(2).unwrap_or_default();
+        if let Err(e) = woollama_server::clients::check_name(&name) {
+            eprintln!("woollamad new-key NAME: {e}");
+            std::process::exit(2);
+        }
+        let (key, block) = woollama_server::clients::new_key(&name);
+        println!("{key}");
+        eprint!("{block}");
+        return;
     }
 
     // `woollamad check-config` → validate config, report, exit. Runs BEFORE build_state: it must

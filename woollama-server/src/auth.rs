@@ -71,7 +71,7 @@ pub fn check_bind_allowed(host: &str) -> Result<(), String> {
 /// Constant-time byte compare — accumulates differences with no content short-circuit.
 /// A length mismatch returns early (matching Python's `secrets.compare_digest`, which
 /// also leaks length); adequate for a bearer-token comparison.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
