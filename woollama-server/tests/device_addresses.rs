@@ -535,3 +535,14 @@ async fn default_is_a_loaded_chat_model_and_nothing_else() {
         assert_eq!(r.headers["x-woollama-model"], want);
     }
 }
+
+#[tokio::test]
+async fn a_blocked_favourite_is_an_error_and_is_never_loaded() {
+    let dev = device(&[CHAT], &[]).await;
+    let more = format!("{DEFAULT}\nblocked = {{ \"vendor/chat-1\" = \"too slow.\" }}");
+    let base = router_with(&block("device-a", &dev, &more)).await;
+    let r = send(&base, "/device-a/v1/chat/completions", ask("default")).await;
+    assert_eq!((r.status, r.code()), (400, "model_blocked"), "{}", r.body);
+    assert!(r.message().ends_with(": too slow."), "{}", r.message());
+    assert!(dev.with(|i| i.started.is_empty()));
+}

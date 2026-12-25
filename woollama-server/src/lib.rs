@@ -87,6 +87,9 @@ pub fn fatal_config_error() -> Option<String> {
     if let Err(e) = config::load_capabilities() {
         return Some(e);
     }
+    if let Err(e) = config::load_blocked() {
+        return Some(e);
+    }
     // A block with a name woollama uses itself would have an address that never answers.
     if let Err(e) = config::load_blocks() {
         return Some(e);
@@ -166,6 +169,11 @@ pub fn check_config() -> i32 {
         Ok(_) => println!("inferencers.toml: OK"),
     }
 
+    if let Err(e) = config::load_blocked() {
+        eprintln!("error: {e}");
+        errors += 1;
+    }
+
     match config::load_blocks() {
         Err(e) => {
             eprintln!("error: {e}");
@@ -191,6 +199,8 @@ pub struct AppState {
     pub inferencers: engine::Registry,
     /// The inferencers somebody wrote in `inferencers.toml`, sorted: each has an address, `/<name>/v1`.
     pub blocks: Vec<String>,
+    /// Models the operator refuses, by inferencer, each with the reason.
+    pub blocked: HashMap<String, config::Blocked>,
     /// What each device has installed.
     pub installed: installed::InstalledCache,
     /// One `(DeviceModelManager, Gate)` pair per management-capable inferencer
@@ -247,6 +257,10 @@ pub async fn build_state() -> AppState {
     }
     let capabilities = config::load_capabilities().unwrap_or_else(|e| {
         eprintln!("woollamad: capabilities load error: {e}");
+        HashMap::new()
+    });
+    let blocked = config::load_blocked().unwrap_or_else(|e| {
+        eprintln!("woollamad: blocked models load error: {e}");
         HashMap::new()
     });
     let blocks = config::load_blocks().unwrap_or_else(|e| {
@@ -327,6 +341,7 @@ pub async fn build_state() -> AppState {
         registry,
         inferencers,
         blocks,
+        blocked,
         installed: installed::InstalledCache::from_env(),
         pools,
         mcp_specs: specs,
@@ -1880,9 +1895,8 @@ async fn messages_create_inner(
     };
 
     let bare = model.split_once('/').map_or("", |(_, rest)| rest).to_string();
-    let caps = state.capabilities.get(provider).cloned().unwrap_or_default();
     if bare != "default" {
-        if let Some(r) = reject_wrong_capability(&caps, &bare, "chat", provider) {
+        if let Some(r) = refuse_model(&state, &inf, &bare, "chat").await {
             return r;
         }
     }
@@ -1894,8 +1908,8 @@ async fn messages_create_inner(
             return passthrough_pooled_to(
                 target_url,
                 &extra_headers,
+                &state,
                 &inf,
-                &caps,
                 manager,
                 gate,
                 &body,
@@ -1996,9 +2010,8 @@ async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
     // that can be pointed at an embedder, and a check that only guards one path is worse than
     // none because it reads as covered. (`default` is not a concrete id — it is resolved against
     // residency and filtered there.)
-    let caps = state.capabilities.get(provider).cloned().unwrap_or_default();
     if bare != "default" {
-        if let Some(r) = reject_wrong_capability(&caps, &bare, "chat", provider) {
+        if let Some(r) = refuse_model(&state, &inf, &bare, "chat").await {
             return r;
         }
     }
@@ -2009,7 +2022,7 @@ async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
     // keeps today's exact stateless-relay path, unchanged.
     if inf.management_url.is_some() {
         if let Some((manager, gate)) = state.pools.get(provider) {
-            return passthrough_pooled(&inf, &caps, manager, gate, &body, &bare).await;
+            return passthrough_pooled(&state, &inf, manager, gate, &body, &bare).await;
         }
     }
 
@@ -2064,8 +2077,7 @@ async fn images_generations(State(state): State<Arc<AppState>>, Json(body): Json
     // the backend answer — issue #20's motivating case is a backend that responds to an
     // unsupported request by taking the whole model service down.
     let bare = model.split_once('/').map(|(_, b)| b).unwrap_or("");
-    let caps = state.capabilities.get(provider).cloned().unwrap_or_default();
-    if let Some(r) = reject_wrong_capability(&caps, bare, "image", provider) {
+    if let Some(r) = refuse_model(&state, &inf, bare, "image").await {
         return r;
     }
 
@@ -2144,8 +2156,7 @@ async fn embeddings_inner(state: Arc<AppState>, body: Value) -> Response {
     // the backend answer — issue #20's motivating case is a backend that responds to an
     // unsupported request by taking the whole model service down.
     let bare = model.split_once('/').map(|(_, b)| b).unwrap_or("");
-    let caps = state.capabilities.get(provider).cloned().unwrap_or_default();
-    if let Some(r) = reject_wrong_capability(&caps, bare, "embedding", provider) {
+    if let Some(r) = refuse_model(&state, &inf, bare, "embedding").await {
         return r;
     }
 
@@ -2275,6 +2286,79 @@ fn warn_fail_open(name: &str) {
     }
 }
 
+fn blocked_reason<'a>(state: &'a AppState, inf: &engine::Inferencer, model: &str) -> Option<&'a str> {
+    state.blocked.get(&inf.name)?.get(model).map(String::as_str)
+}
+
+fn refuse_blocked(state: &AppState, inf: &engine::Inferencer, model: &str) -> Option<Response> {
+    let why = blocked_reason(state, inf, model)?;
+    let message = format!("\"{model}\" is blocked on {}: {}.", inf.name, why.trim_end_matches('.'));
+    Some(coded(StatusCode::BAD_REQUEST, "model_blocked", message, "invalid_request_error"))
+}
+
+/// Why `bare` cannot serve `capability` here, as an answer to send, before the request takes a place
+/// in the queue. `None`: go on. Whatever is not known is allowed.
+///
+/// The order is from sure to less sure: the operator's block, then what the device has, then what the
+/// operator declared (it wins over the device's word, which has been wrong), then the device's kind.
+async fn refuse_model(state: &AppState, inf: &engine::Inferencer, bare: &str, capability: &str) -> Option<Response> {
+    let name = &inf.name;
+    let model = inf.virtual_models.get(bare).map_or(bare, String::as_str);
+    if let Some(r) = refuse_blocked(state, inf, model) {
+        return Some(r);
+    }
+
+    let mut list = state.installed.get(inf).await;
+    if list.as_ref().is_some_and(|l| l.find(model).is_none()) {
+        list = state.installed.read(inf, installed::SURE_AGE).await;
+    }
+    let found = list.as_ref().and_then(|l| l.find(model));
+    // An empty list says nothing: a device that is starting sends one.
+    let sure = list.as_ref().is_some_and(|l| l.current && !l.models.is_empty());
+    let loaded = || state.pools.get(name).is_some_and(|(m, _)| m.snapshot().iter().any(|l| l == model));
+    if found.is_none() && sure && !loaded() {
+        let hint = match installed_elsewhere(state, inf, model).await {
+            e if e.is_empty() => format!("GET /{name}/v1/models lists what is."),
+            e => format!("It is installed on {}.", e.join(", ")),
+        };
+        let message = format!("\"{model}\" is not installed on {name}. {hint}");
+        return Some(coded(StatusCode::NOT_FOUND, "model_not_installed", message, "not_found"));
+    }
+
+    let caps = state.capabilities.get(name).cloned().unwrap_or_default();
+    if config::serves(&caps, model, capability).is_some() {
+        return reject_wrong_capability(&caps, model, capability, name);
+    }
+    let kind = found.and_then(|m| m.kind.as_deref())?;
+    if installed::kind_serves(kind, capability) != Some(false) {
+        return None;
+    }
+    let is = match kind {
+        "Text Embedding" => "makes embeddings".to_string(),
+        "Text-to-Image" => "makes pictures".to_string(),
+        k => format!("is a model of the kind \"{k}\""),
+    };
+    let cannot = match capability {
+        "embedding" => "make embeddings",
+        "image" => "make pictures",
+        c => c,
+    };
+    let message = format!("\"{model}\" {is}. It cannot {cannot}.");
+    Some(coded(StatusCode::BAD_REQUEST, "model_wrong_kind", message, "invalid_request_error"))
+}
+
+/// The other devices with an address that have `model` and do not block it.
+async fn installed_elsewhere(state: &AppState, inf: &engine::Inferencer, model: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for other in state.blocks.iter().filter(|b| **b != inf.name).filter_map(|b| state.inferencers.resolve(b)) {
+        let has = state.installed.get(&other).await.is_some_and(|l| l.find(model).is_some());
+        if has && blocked_reason(state, &other, model).is_none() {
+            out.push(other.name.clone());
+        }
+    }
+    out
+}
+
 /// Refuse a request routed to a model the operator has positively declared cannot serve this
 /// endpoint. `None` = allowed.
 ///
@@ -2297,8 +2381,9 @@ fn reject_wrong_capability(
         .filter(|(name, pats)| name.as_str() != capability && pats.iter().any(|p| fnmatch(p, model)))
         .map(|(name, _)| name.as_str())
         .collect();
-    Some(err_response(
+    Some(coded(
         StatusCode::BAD_REQUEST,
+        "model_wrong_kind",
         format!(
             "model '{provider}/{model}' is declared as {} for this inferencer, not '{capability}' — \
              it cannot serve this endpoint. Adjust [inferencers.{provider}.capabilities] if that \
@@ -2417,22 +2502,22 @@ fn default_candidates(
 /// `Backpressure` => 503 + `Retry-After`; device errors => 502. A direct port of
 /// `router.py::_passthrough_pooled`.
 async fn passthrough_pooled(
+    state: &AppState,
     inf: &engine::Inferencer,
-    caps: &config::CapabilityMap,
     manager: &Arc<pool::DeviceModelManager>,
     gate: &pool::Gate,
     body: &Value,
     bare: &str,
 ) -> Response {
-    passthrough_pooled_to(inf.chat_url(), &HashMap::new(), inf, caps, manager, gate, body, bare).await
+    passthrough_pooled_to(inf.chat_url(), &HashMap::new(), state, inf, manager, gate, body, bare).await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn passthrough_pooled_to(
     target_url: String,
     extra_headers: &HashMap<String, String>,
+    state: &AppState,
     inf: &engine::Inferencer,
-    caps: &config::CapabilityMap,
     manager: &Arc<pool::DeviceModelManager>,
     gate: &pool::Gate,
     body: &Value,
@@ -2445,12 +2530,18 @@ async fn passthrough_pooled_to(
     // arbitrate — woollama is not the only consumer of its management API, so our view is a cache,
     // never a ledger. A concrete model id or an alias needs no device round trip.
     let loaded = if bare == "default" {
-        default_candidates(
-            inf,
-            caps,
-            "chat",
-            manager.residency().await,
-        )
+        let caps = state.capabilities.get(&inf.name).cloned().unwrap_or_default();
+        let mut residency = manager.residency().await;
+        let list = state.installed.get(inf).await;
+        // For `default` a known kind must be one that chats, which is stricter than a request that
+        // names its model: nobody asked for THIS model, so an OCR model that might answer is no answer.
+        residency.models.retain(|m| {
+            let kind = list.as_ref().and_then(|l| l.find(m)).and_then(|m| m.kind.as_deref());
+            blocked_reason(state, inf, m).is_none()
+                && (config::serves(&caps, m, "chat") == Some(true)
+                    || kind.is_none_or(|k| installed::kind_serves(k, "chat") == Some(true)))
+        });
+        default_candidates(inf, &caps, "chat", residency)
     } else {
         manager.snapshot()
     };
@@ -2459,6 +2550,10 @@ async fn passthrough_pooled_to(
         Ok(r) => r,
         Err(e) => return err_response(StatusCode::BAD_REQUEST, e.0, "invalid_request_error"),
     };
+    // Only a blocked `virtual.default` gets here: loaded ones were left out, named ones were refused.
+    if let Some(r) = refuse_blocked(state, inf, &real) {
+        return r;
+    }
 
     // Everything after resolution answers for `real`, so tag it here: the caller knows only the
     // requested id, which for `default` is not the model that served.

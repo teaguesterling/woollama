@@ -646,6 +646,32 @@ fn parse_capabilities_doc(doc: &toml::Value) -> Result<HashMap<String, Capabilit
     Ok(out)
 }
 
+/// Models the operator refuses, per inferencer: exact model id -> the reason, which the caller sees.
+/// `blocked = { "vendor/model" = "why" }`. A reason is required: a refusal without one sends the
+/// caller to read this file.
+pub type Blocked = std::collections::BTreeMap<String, String>;
+
+pub fn load_blocked() -> Result<HashMap<String, Blocked>, String> {
+    let Some(doc) = read_inferencers_toml_doc()? else { return Ok(HashMap::new()) };
+    parse_blocked(&doc)
+}
+
+fn parse_blocked(doc: &toml::Value) -> Result<HashMap<String, Blocked>, String> {
+    let mut out = HashMap::new();
+    let Some(infs) = doc.get("inferencers").and_then(toml::Value::as_table) else { return Ok(out) };
+    for (name, spec) in infs {
+        let Some(v) = spec.get("blocked") else { continue };
+        let bad = || format!("inferencers.toml: [inferencers.{name}] 'blocked' must be {{ \"model\" = \"reason\" }}, with a reason for each model");
+        let mut map = Blocked::new();
+        for (model, why) in v.as_table().ok_or_else(bad)? {
+            let why = why.as_str().map(str::trim).filter(|w| !w.is_empty()).ok_or_else(bad)?;
+            map.insert(model.clone(), why.to_string());
+        }
+        out.insert(name.clone(), map);
+    }
+    Ok(out)
+}
+
 /// First path segments that woollama's own surface uses, and `woollama`, the recipe namespace.
 pub const RESERVED_NAMES: &[&str] = &["v1", "w1", "mcp", "tiiny", "woollama"];
 

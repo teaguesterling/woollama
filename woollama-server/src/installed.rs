@@ -14,6 +14,11 @@ use woollama_engine as engine;
 
 use crate::tiiny;
 
+/// This sits on the request path, so a device that does not answer may not cost much.
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// A list this young is believed when it says that a model is NOT there. An older one is read again
+/// first, because somebody may have just installed the model.
+pub(crate) const SURE_AGE: Duration = Duration::from_secs(5);
 /// After a failed read, how long nobody asks again. A device that is switched off costs a full
 /// timeout, and each request would pay it.
 const RETRY_AGE: Duration = Duration::from_secs(10);
@@ -38,6 +43,19 @@ impl List {
     pub fn find(&self, id: &str) -> Option<&Model> {
         self.models.iter().find(|m| m.id == id)
     }
+}
+
+/// Can a model of this kind serve `capability` (`chat`, `embedding`, `image`)? `None`: the kind does
+/// not say. `Image-to-Text` is one of those: some of them answer a chat request, so it is not refused.
+pub(crate) fn kind_serves(kind: &str, capability: &str) -> Option<bool> {
+    let does = match kind {
+        "Text Generation" | "Image-Text-to-Text" => "chat",
+        "Text Embedding" => "embedding",
+        "Text-to-Image" => "image",
+        "Text Reranking" | "Text Classification" | "ASR" | "Text-to-Speech" | "Music Generation" | "Image-to-3D" => "",
+        _ => return None,
+    };
+    Some(does == capability)
 }
 
 #[derive(Default)]
@@ -75,7 +93,8 @@ impl InstalledCache {
         let mut e = cell.lock().await;
         let within = |at: Option<Instant>, age: Duration| at.is_some_and(|t| t.elapsed() < age);
         if !within(e.read_at, max_age.min(self.ttl)) && !within(e.failed_at, RETRY_AGE) {
-            match tiiny::installed(inf).await {
+            let read = tokio::time::timeout(READ_TIMEOUT, tiiny::installed(inf)).await;
+            match read.unwrap_or_else(|_| Err("no answer in time".into())) {
                 Ok(models) => *e = Entry { models: Some(models), read_at: Some(Instant::now()), failed_at: None },
                 Err(why) => {
                     eprintln!("woollamad: could not read the installed models of '{}': {why}", inf.name);
@@ -85,5 +104,25 @@ impl InstalledCache {
         }
         let current = e.failed_at.is_none();
         e.models.clone().map(|models| List { models, current })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kind_serves;
+
+    #[test]
+    fn only_a_kind_that_is_clear_says_yes_or_no() {
+        let row = |k| ["chat", "embedding", "image"].map(|c| kind_serves(k, c));
+        assert_eq!(row("Text Generation"), [Some(true), Some(false), Some(false)]);
+        assert_eq!(row("Image-Text-to-Text"), [Some(true), Some(false), Some(false)]);
+        assert_eq!(row("Text Embedding"), [Some(false), Some(true), Some(false)]);
+        assert_eq!(row("Text-to-Image"), [Some(false), Some(false), Some(true)]);
+        for k in ["Text Reranking", "Text Classification", "ASR", "Text-to-Speech", "Music Generation", "Image-to-3D"] {
+            assert_eq!(row(k), [Some(false); 3], "{k}");
+        }
+        for k in ["Image-to-Text", "Something New", ""] {
+            assert_eq!(row(k), [None; 3], "{k}");
+        }
     }
 }
