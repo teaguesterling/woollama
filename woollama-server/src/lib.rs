@@ -33,9 +33,11 @@ use serde_json::{json, Value};
 use woollama_engine as engine;
 use engine::EngineError;
 
+pub mod access;
 pub mod auth;
 pub mod binding;
 mod claude_code;
+pub mod clients;
 mod config;
 mod conversations;
 mod device_addr;
@@ -91,7 +93,8 @@ pub fn fatal_config_error() -> Option<String> {
         return Some(e);
     }
     // A block with a name woollama uses itself would have an address that never answers.
-    if let Err(e) = config::load_blocks() {
+    // A broken clients.toml must not read as "no clients.toml": that would open what it closes.
+    if let Err(e) = config::load_blocks().and_then(|b| clients::load(&b)) {
         return Some(e);
     }
     if let Err(e) = engine::Registry::from_config() {
@@ -179,7 +182,20 @@ pub fn check_config() -> i32 {
             eprintln!("error: {e}");
             errors += 1;
         }
-        Ok(b) => println!("addresses: {}", b.iter().map(|n| format!("/{n}/v1")).collect::<Vec<_>>().join(", ")),
+        Ok(b) => {
+            println!("addresses: {}", b.iter().map(|n| format!("/{n}/v1")).collect::<Vec<_>>().join(", "));
+            match clients::load(&b) {
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    errors += 1;
+                }
+                Ok(Some(c)) => {
+                    let names: Vec<&str> = c.list.iter().map(|c| c.name.as_str()).collect();
+                    println!("clients.toml: {} key(s) ({})", names.len(), names.join(", "));
+                }
+                Ok(None) => {}
+            }
+        }
     }
 
     if errors == 0 {
@@ -199,6 +215,8 @@ pub struct AppState {
     pub inferencers: engine::Registry,
     /// The inferencers somebody wrote in `inferencers.toml`, sorted: each has an address, `/<name>/v1`.
     pub blocks: Vec<String>,
+    /// The keys of `clients.toml`.
+    pub clients: Arc<clients::ClientStore>,
     /// Models the operator refuses, by inferencer, each with the reason.
     pub blocked: HashMap<String, config::Blocked>,
     /// What each device has installed.
@@ -336,11 +354,13 @@ pub async fn build_state() -> AppState {
     // ONLY place backends are constructed, and it names no concrete backend type (see
     // `pattern_backend::register_all`). Registration order = dispatch order after native recipes.
     let pattern_backends = pattern_backend::register_all().await;
+    let clients = Arc::new(clients::ClientStore::open(&blocks));
     AppState {
         recipes,
         registry,
         inferencers,
         blocks,
+        clients,
         blocked,
         installed: installed::InstalledCache::from_env(),
         pools,
@@ -492,6 +512,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     router
         .nest_service("/mcp", mcp_svc)
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), access::gate))
         // Outermost, so every route is covered — including the reverse-proxy mounts above and
         // anything added later. A layer someone must remember to attach per-route is a layer that
         // will be missing from the route that matters.
@@ -944,10 +965,12 @@ struct InFlight {
 impl InFlight {
     fn cancelled_line(&self) -> String {
         format!(
-            "woollamad: {} {} 499 {}ms origin=cancelled caller={}",
+            "woollamad: {} {} 499 {}ms origin=cancelled{} caller={}",
             self.method,
             self.path,
             self.started.elapsed().as_millis(),
+            // Still set here: tokio drops a scoped future inside its scope.
+            access::Access::log_field(),
             self.caller
         )
     }
@@ -984,15 +1007,16 @@ async fn access_log(req: axum::extract::Request, next: axum::middleware::Next) -
     flight.answered = true;
     let served = apply_served(&mut resp);
     let upstream = resp.extensions().get::<RelayedFrom>().map(|r| r.0);
-    eprint_line(&format_access_line(
+    let line = format_access_line(
         &flight.method,
         &flight.path,
         resp.status().as_u16(),
         flight.started.elapsed().as_millis(),
         upstream,
         served.as_ref(),
-        Some(&flight.caller),
-    ));
+        None,
+    );
+    eprint_line(&format!("{line}{} caller={}", access::Access::log_field(), flight.caller));
     resp
 }
 
@@ -1255,6 +1279,9 @@ async fn orchestrate_stream(
     model: String,
 ) -> Response {
     // claude-code is non-streaming: run it, then surface the whole answer as one delta.
+    if let Err(e) = check_blocked(&state, &recipe.inferencer) {
+        return engine_err_response(e);
+    }
     if let Some(cc_model) = recipe.inferencer.strip_prefix("claude-code/") {
         let text = match run_claude_recipe(&state, &recipe, &messages, cc_model).await {
             Ok(resp) => resp["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string(),
@@ -1271,9 +1298,6 @@ async fn orchestrate_stream(
             yield Ok(Bytes::from("data: [DONE]\n\n"));
         });
         return sse_response(body);
-    }
-    if let Err(e) = check_blocked(&state, &recipe.inferencer) {
-        return engine_err_response(e);
     }
     let recipe_val = recipe.to_value();
     let provider: Arc<dyn engine::ToolProvider> =
@@ -1449,10 +1473,10 @@ pub(crate) async fn orchestrate_recipe(
     recipe: &config::Recipe,
     messages: &Value,
 ) -> Result<Value, EngineError> {
+    check_blocked(state, &recipe.inferencer)?;
     if let Some(cc_model) = recipe.inferencer.strip_prefix("claude-code/") {
         return run_claude_recipe(state, recipe, messages, cc_model).await;
     }
-    check_blocked(state, &recipe.inferencer)?;
     let recipe_val = recipe.to_value();
     let provider: Arc<dyn engine::ToolProvider> =
         Arc::new(mcp_registry::RegistryToolProvider { reg: state.registry.clone() });
@@ -1474,7 +1498,8 @@ pub(crate) async fn orchestrate_recipe(
 /// optional live `discover`, namespaced `provider/<id>`) plus `woollama/<recipe>`.
 async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
     let mut data: Vec<Value> = Vec::new();
-    for inf in state.inferencers.list() {
+    let access = access::Access::current(&state);
+    for inf in state.inferencers.list().into_iter().filter(|i| access.may_use(&i.name)) {
         let mut seen = std::collections::HashSet::new();
         let mut ids = inf.models.clone();
         if inf.discover {
@@ -1546,6 +1571,9 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
                 }));
             }
         }
+    }
+    if !access.full {
+        return Json(json!({"object": "list", "data": data}));
     }
     let mut recipe_names: Vec<String> = state.recipes.keys().cloned().collect();
     recipe_names.sort();
@@ -1977,6 +2005,9 @@ async fn messages_create_inner(
     body: Value,
 ) -> Response {
     let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    if let Err(e) = check_allowed(&state, &model) {
+        return engine_err_response(e);
+    }
     let provider = model.split('/').next().unwrap_or("");
     let Some(inf) = state.inferencers.resolve(provider) else {
         return err_response(
@@ -1984,7 +2015,7 @@ async fn messages_create_inner(
             format!(
                 "unknown model namespace: '{model}'. Use '<provider>/<model>' for a known \
                  inferencer ({}).",
-                state.inferencers.names().join(", ")
+                names_for_caller(&state)
             ),
             "invalid_request_error",
         );
@@ -2061,7 +2092,8 @@ async fn messages_create_inner(
 fn served_route(state: &AppState, body: &Value) -> Option<(String, String)> {
     let model = body.get("model").and_then(Value::as_str)?;
     let (provider, bare) = model.split_once('/')?;
-    if provider == "woollama" {
+    // A refusal must not tell, by its headers, that the name exists.
+    if provider == "woollama" || !access::Access::current(state).may_use(provider) {
         return None;
     }
     state.inferencers.resolve(provider)?;
@@ -2070,6 +2102,9 @@ fn served_route(state: &AppState, body: &Value) -> Option<(String, String)> {
 
 async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
     let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    if let Err(e) = check_allowed(&state, &model) {
+        return engine_err_response(e);
+    }
 
     if let Some(name) = model.strip_prefix("woollama/") {
         // Native recipe WINS; else a backend pattern (it resolves its own model — fabric uses
@@ -2105,7 +2140,7 @@ async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
             format!(
                 "unknown model namespace: '{model}'. Use 'woollama/<recipe>' or \
                  '<provider>/<model>' for a known inferencer ({}).",
-                state.inferencers.names().join(", ")
+                names_for_caller(&state)
             ),
             "invalid_request_error",
         );
@@ -2169,6 +2204,9 @@ async fn chat_completions_inner(state: Arc<AppState>, body: Value) -> Response {
 /// path's 180s.
 async fn images_generations(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    if let Err(e) = check_allowed(&state, &model) {
+        return engine_err_response(e);
+    }
     let provider = model.split('/').next().unwrap_or("");
     let Some(inf) = state.inferencers.resolve(provider) else {
         return err_response(
@@ -2176,7 +2214,7 @@ async fn images_generations(State(state): State<Arc<AppState>>, Json(body): Json
             format!(
                 "unknown model namespace: '{model}'. Use '<provider>/<model>' for a known \
                  inferencer ({}).",
-                state.inferencers.names().join(", ")
+                names_for_caller(&state)
             ),
             "invalid_request_error",
         );
@@ -2238,6 +2276,9 @@ async fn embeddings(State(state): State<Arc<AppState>>, Json(body): Json<Value>)
 
 async fn embeddings_inner(state: Arc<AppState>, body: Value) -> Response {
     let model = body.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+    if let Err(e) = check_allowed(&state, &model) {
+        return engine_err_response(e);
+    }
     let provider = model.split('/').next().unwrap_or("");
     let Some(inf) = state.inferencers.resolve(provider) else {
         return err_response(
@@ -2245,7 +2286,7 @@ async fn embeddings_inner(state: Arc<AppState>, body: Value) -> Response {
             format!(
                 "unknown model namespace: '{model}'. Use '<provider>/<model>' for a known \
                  inferencer ({}).",
-                state.inferencers.names().join(", ")
+                names_for_caller(&state)
             ),
             "invalid_request_error",
         );
@@ -2375,9 +2416,42 @@ fn blocked_reason<'a>(state: &'a AppState, name: &str, model: &str) -> Option<&'
     state.blocked.get(name)?.get(model).map(String::as_str)
 }
 
-/// `Err` if the operator blocks this `<provider>/<model>`. For the ways in that do not go through
+fn refusal(code: &str, message: String) -> EngineError {
+    let mut e = EngineError::new(message.clone(), "permission_error", 403);
+    e.payload = Some(json!({"error": {"message": message, "type": "permission_error", "code": code}}));
+    e
+}
+
+pub(crate) fn not_allowed(access: &access::Access, block: &str) -> EngineError {
+    refusal("not_allowed", access.not_allowed(&block.chars().take(ID_MAX).collect::<String>()))
+}
+
+/// The names an error may list: only what the caller may use.
+fn names_for_caller(state: &AppState) -> String {
+    let access = access::Access::current(state);
+    state.inferencers.names().into_iter().filter(|n| access.may_use(n)).collect::<Vec<_>>().join(", ")
+}
+
+/// `Err` if this request's key may not use `<provider>/<model>`. Every handler that takes a model asks
+/// this first, before a device or the queue sees anything.
+fn check_allowed(state: &AppState, full: &str) -> Result<(), EngineError> {
+    let access = access::Access::current(state);
+    let provider = full.split('/').next().unwrap_or("");
+    // No model: the handler says so, or takes the one of a stored conversation, and that is checked.
+    if provider.is_empty() {
+        return Ok(());
+    }
+    // A recipe names its own device: that one is checked where the recipe runs.
+    if provider == "woollama" {
+        return if access.full { Ok(()) } else { Err(refusal("needs_full", access.needs_full("recipes"))) };
+    }
+    if access.may_use(provider) { Ok(()) } else { Err(not_allowed(&access, provider)) }
+}
+
+/// `Err` if the key may not use this `<provider>/<model>`, or the operator blocks it. For the ways in that do not go through
 /// `refuse_model`: recipes and `/v1/responses`, which hand the request to the engine.
 fn check_blocked(state: &AppState, full: &str) -> Result<(), EngineError> {
+    check_allowed(state, full)?;
     let Some((name, model)) = full.split_once('/') else { return Ok(()) };
     let Some(why) = blocked_reason(state, name, model) else { return Ok(()) };
     let message = format!("\"{model}\" is blocked on {name}: {}.", why.trim_end_matches('.'));
@@ -2445,7 +2519,8 @@ async fn refuse_model(state: &AppState, inf: &engine::Inferencer, bare: &str, ca
 /// The other devices with an address that have `model` and do not block it.
 async fn installed_elsewhere(state: &AppState, inf: &engine::Inferencer, model: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for other in state.blocks.iter().filter(|b| **b != inf.name).filter_map(|b| state.inferencers.resolve(b)) {
+    let access = access::Access::current(state);
+    for other in state.blocks.iter().filter(|b| **b != inf.name && access.may_use(b)).filter_map(|b| state.inferencers.resolve(b)) {
         let has = state.installed.get(&other).await.is_ok_and(|l| l.find(model).is_some());
         if has && blocked_reason(state, &other.name, model).is_none() {
             out.push(other.name.clone());
@@ -2750,6 +2825,9 @@ async fn responses_create(State(state): State<Arc<AppState>>, Json(body): Json<V
                 let Some(recipe) = state.recipes.get(name) else {
                     return err_response(StatusCode::NOT_FOUND, format!("unknown recipe '{name}'"), "not_found");
                 };
+                if let Err(e) = check_blocked(&state, &recipe.inferencer) {
+                    return engine_err_response(e);
+                }
                 if let Some(cc_model) = recipe.inferencer.strip_prefix("claude-code/") {
                     // claude-code is non-streaming: the answer is one delta.
                     let text = match run_claude_recipe(&state, recipe, &json!(messages), cc_model).await {
@@ -2758,9 +2836,6 @@ async fn responses_create(State(state): State<Arc<AppState>>, Json(body): Json<V
                     };
                     futures::stream::once(async move { Ok::<String, EngineError>(text) }).boxed()
                 } else {
-                    if let Err(e) = check_blocked(&state, &recipe.inferencer) {
-                        return engine_err_response(e);
-                    }
                     let recipe_val = recipe.to_value();
                     let provider: Arc<dyn engine::ToolProvider> =
                         Arc::new(mcp_registry::RegistryToolProvider { reg: state.registry.clone() });
@@ -2874,6 +2949,16 @@ async fn responses_stateful(state: &AppState, body: &Value, model: &str, message
         t.get(&conv.id).unwrap_or(conv)
     };
 
+    // Both come from the stored conversation, so no check on the request has seen them. The backend
+    // decides what runs: a `claude-resume` row starts `claude` whatever its model says.
+    let runs = match conv.backend.as_str() {
+        "claude-resume" => "claude-code",
+        "managed-agents" => "claude-agent",
+        _ => "",
+    };
+    if let Err(e) = check_allowed(state, runs).and_then(|()| check_allowed(state, &conv.model)) {
+        return engine_err_response(e);
+    }
     let options = body.get("options").cloned();
     let turn: Result<(String, Option<Value>), EngineError> = match conv.backend.as_str() {
         "claude-resume" => claude_resume_turn(state, &conv.id, &conv.model, messages).await.map(|t| (t, None)),

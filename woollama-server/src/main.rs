@@ -26,6 +26,7 @@ async fn main() {
                  woollamad                 serve the OpenAI + MCP surfaces (loopback TCP + unix socket)\n  \
                  woollamad mcp             serve the MCP surface over stdio\n  \
                  woollamad check-config    validate config and exit non-zero on any problem\n  \
+                 woollamad new-key NAME    print a new client key, and its clients.toml block on stderr\n  \
                  woollamad --version       print the version\n\n\
                  Config lives in $WOOLLAMA_CONFIG_DIR (default $XDG_CONFIG_HOME/woollama).\n\
                  See https://woollama.readthedocs.io/",
@@ -34,6 +35,20 @@ async fn main() {
             return;
         }
         _ => {}
+    }
+
+    // `woollamad new-key NAME`: the key alone on stdout, so that a pipe takes only the key. It writes
+    // no file.
+    if arg1.as_deref() == Some("new-key") {
+        let name = std::env::args().nth(2).unwrap_or_default();
+        if let Err(e) = woollama_server::clients::check_name(&name) {
+            eprintln!("woollamad new-key NAME: {e}");
+            std::process::exit(2);
+        }
+        let (key, block) = woollama_server::clients::new_key(&name);
+        println!("{key}");
+        eprint!("{block}");
+        return;
     }
 
     // `woollamad check-config` → validate config, report, exit. Runs BEFORE build_state: it must
@@ -84,7 +99,9 @@ async fn main() {
     // Fail closed: refuse to bind a non-loopback address without an auth token, rather than
     // silently exposing an unauthenticated surface to the network. No-op for the default
     // (loopback) bind and for any token-bearing deployment.
-    if let Err(e) = woollama_server::auth::check_bind_allowed(&host) {
+    // With clients, every request needs a key, so any address is as safe as with a token.
+    let clients = state.clients.clone();
+    if let (None, Err(e)) = (clients.current(), woollama_server::auth::check_bind_allowed(&host)) {
         eprintln!("woollamad: {e}");
         std::process::exit(1);
     }
@@ -112,15 +129,16 @@ async fn main() {
     let backends = state.pattern_backends.clone(); // for graceful shutdown (e.g. kill managed fabric)
     let app = woollama_server::router(state);
     // TCP surface is access-controlled: apply the auth layer and serve with peer ConnectInfo so
-    // the layer can see the client IP. The UDS app carries NO auth layer — the mode-0600 socket is
+    // the layer can see the client IP. The UDS app asks for no key — the mode-0600 socket is
     // the credential — so local MCP clients (panel/CLI/cosmic-fabric) stay exempt.
     let app_tcp =
-        app.clone().layer(axum::middleware::from_fn(woollama_server::auth::require_surface_auth));
+        app.clone().layer(axum::middleware::from_fn_with_state(clients.clone(), woollama_server::auth::require_key));
+    tokio::spawn(woollama_server::clients::watch(clients));
     let tcp_task = tokio::spawn(async move {
         axum::serve(tcp, app_tcp.into_make_service_with_connect_info::<SocketAddr>()).await
     });
     let unix_task = unix.map(|u| {
-        let app_unix = app.clone();
+        let app_unix = app.clone().layer(axum::middleware::from_fn(woollama_server::auth::local_access));
         tokio::spawn(async move { axum::serve(u, app_unix).await })
     });
 

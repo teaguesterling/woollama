@@ -17,6 +17,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use rmcp::ErrorData as McpError;
 use serde_json::{json, Value};
 
+use crate::access::{Access, ACCESS};
 use crate::AppState;
 
 #[derive(Clone)]
@@ -128,10 +129,17 @@ impl ServerHandler for WoollamaMcp {
     async fn call_tool(
         &self,
         req: CallToolRequestParams,
-        _c: RequestContext<RoleServer>,
+        c: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         if req.name == "chat" {
-            return self.run_chat(req.arguments).await;
+            // The session runs in its own task, so the caller's access comes with the HTTP request.
+            // Over stdio there is none: that is a local caller.
+            let http = c.extensions.get::<axum::http::request::Parts>();
+            let access = match http {
+                None => Access::local(),
+                Some(parts) => parts.extensions.get::<Access>().cloned().unwrap_or_else(|| Access::current(&self.state)),
+            };
+            return ACCESS.scope(access, self.run_chat(req.arguments)).await;
         }
         // A re-exported downstream tool — proxy it (content + structured_content verbatim).
         let args = req.arguments.map(Value::Object).unwrap_or_else(|| json!({}));

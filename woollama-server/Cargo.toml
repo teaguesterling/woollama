@@ -49,6 +49,9 @@ bytes = "1"
 tempfile = "3"
 # Decode `data:image/...;base64,...` URLs to bytes for the fabric `-a` vision path.
 base64 = "0.22"
+# clients.toml: keys are 32 random bytes, and the file holds their SHA-256.
+sha2 = "0.10"
+getrandom = "0.4"
 
 # Test fixtures — only built with `--features test-fixtures` (kept out of `cargo install`).
 [[bin]]

@@ -12,6 +12,9 @@ optional — woollama falls back to bundled defaults for `mcp.json` and
 | `recipes.toml` | Named recipes (system prompt + tools + inferencer) | bundled default |
 | `inferencers.toml` | OpenAI-compatible inference backends | built-in providers only |
 
+A fourth file, [`clients.toml`](#clientstoml), is for a router that other machines or apps use: it gives
+each of them its own key.
+
 `${VAR}` references are expanded from the environment in `mcp.json` and
 `inferencers.toml` (e.g. `base_url = "${VLLM_URL}/v1"`).
 
@@ -906,6 +909,78 @@ kind = "ollama"
 
 See also: [Pattern templating](patterns.md) · [Extending woollama](extending.md) ·
 [Environment variables](environment.md) · [Security model](security.md).
+
+## `clients.toml`
+
+One key for each caller, and what that key may use. Without this file nothing changes:
+`WOOLLAMA_TOKEN` and the rule for local callers decide, as before.
+
+```toml
+[clients.laptop]
+kind   = "host"                    # host, app or user: only a label
+sha256 = "<64 hex characters>"     # the hash of the key, never the key
+allow  = ["device-a"]              # the inferencers it may use
+
+[clients.web-app]
+kind   = "app"
+sha256 = "<64 hex characters>"
+allow  = ["device-a", "device-b"]
+max_requests = 2                   # optional: how many may run or wait at the same time
+```
+
+**To make a key:** `woollamad new-key laptop`. The key goes to stdout, and its block for this file goes
+to stderr. woollama keeps neither. A caller sends `Authorization: Bearer <key>`.
+
+| Setting | Meaning |
+|---|---|
+| `allow` | Blocks of `inferencers.toml`, built-in providers, `claude-code` or `claude-agent`. The key gets no other model, on no path. For a key without `full`, lists and errors do not name the others |
+| `full = true` | Also the paths that run tools or show what other callers stored. See the next table |
+| `page = true` | Only the read-only device page. Needs `allow = []` |
+| `max_requests` | The next `POST` above it gets `429` with the code `key_busy`. A stream counts until its last byte |
+
+| A key with | Reaches |
+|---|---|
+| `allow` | `/v1/models`, `/v1/chat/completions`, `/v1/messages`, `/v1/embeddings`, `/v1/images/generations`, `/<name>/v1/...` |
+| `page = true` | `GET /tiiny/...` |
+| `full = true` | Every path. `allow` still limits the inferencers, recipes included |
+
+Every path that is not in the table is closed to a key without `full`, also one that a later version
+adds. The answer is `403` with the code `needs_full`. An inferencer that `allow` does not name gives
+`403` with `not_allowed`.
+
+Four things to know about `full`:
+
+- Pattern backends (fabric) and downstream MCP tools do not count as inferencers. A `full` key can use
+  them all.
+- All `full` keys see the same stored conversations.
+- The device page and some errors show the names of all inferencers to a `full` key.
+- Give it to a person, not to a machine or an app.
+
+**While `woollamad` runs,** it looks at the file every 2 seconds, and reads a change when the file has been the
+same for half a second. A new key works, and a removed key stops, without a restart. A request that already runs is not cut. The log says which file is in force:
+
+```text
+woollamad: clients.toml loaded sha256=<hash of the file> keys=2
+woollamad: clients.toml NOT loaded, the old keys stay in force: <reason>
+```
+
+- **To stop a key, remove its block, then look for the first line.** If the file has a mistake, the
+  second line comes and the key still works.
+- An empty file and a deleted file are mistakes too: the old keys stay in force. To go back to no keys at
+  all, delete the file and restart.
+- To put back an old version of the file can bring a stopped key back.
+- At start, a file with a mistake stops `woollamad`. `woollamad check-config` tells you before.
+
+- `allow` may name a block that is new in `inferencers.toml`. The key loads at once; the new block itself
+  needs a restart.
+
+Write the file in one step (write a new file, then rename it), so that `woollamad` never sees a half.
+
+With this file, every TCP request needs a key, from the same machine too, and `woollamad` may listen on
+a network address. `WOOLLAMA_TOKEN` keeps working beside it, if it is set, and opens everything. The
+Unix socket needs no key.
+
+The access log (the line for each request on stderr) shows the client as `key=<name>`, and `key=shared` for `WOOLLAMA_TOKEN`.
 
 ### `slurm-licenses.json`
 

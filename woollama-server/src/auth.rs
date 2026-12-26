@@ -13,6 +13,9 @@
 //!     a token-bearing deployment is *uniformly* authenticated. This is what makes an
 //!     explicit non-loopback `WOOLLAMA_ADDRESS` acceptable.
 //!
+//!   * **`clients.toml`** (see [`crate::clients`]): every TCP request must present the key of a
+//!     client, or `WOOLLAMA_TOKEN` if that is set too. The key decides what the request may use.
+//!
 //! **Unix-socket peers are exempt by construction**: this middleware is applied ONLY
 //! to the TCP-served app (see main.rs); the UDS app carries no auth layer, because the
 //! mode-0600 socket file *is* the credential. So [`authorize`] only ever decides TCP
@@ -20,13 +23,17 @@
 //! cosmic-fabric).
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use axum::{
-    extract::{ConnectInfo, Request},
+    extract::{ConnectInfo, Request, State},
     http::{header, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+
+use crate::access::{Access, ACCESS};
+use crate::clients::ClientStore;
 
 pub const ENV_TOKEN: &str = "WOOLLAMA_TOKEN";
 
@@ -71,7 +78,7 @@ pub fn check_bind_allowed(host: &str) -> Result<(), String> {
 /// Constant-time byte compare — accumulates differences with no content short-circuit.
 /// A length mismatch returns early (matching Python's `secrets.compare_digest`, which
 /// also leaks length); adequate for a bearer-token comparison.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -109,6 +116,45 @@ pub fn authorize(peer_host: &str, authorization: Option<&str>) -> Option<String>
 /// (peer address + `Authorization` header) and either short-circuits a 401 or calls
 /// `next` — it never touches the response body, so SSE streams pass through unbuffered.
 pub async fn require_surface_auth(req: Request, next: Next) -> Response {
+    with_key(None, req, next).await
+}
+
+/// The layer of the unix socket: the mode-0600 file is the credential.
+pub async fn local_access(req: Request, next: Next) -> Response {
+    pass(Access::local(), req, next).await
+}
+
+/// Both a task-local, for the handlers, and an extension, for `/mcp`, whose calls run in another task.
+async fn pass(access: Access, mut req: Request, next: Next) -> Response {
+    req.extensions_mut().insert(access.clone());
+    ACCESS.scope(access, next.run(req)).await
+}
+
+/// The key decides: a client's own access, or everything for `WOOLLAMA_TOKEN`.
+fn access_for(store: Option<&ClientStore>, peer_host: &str, authorization: Option<&str>) -> Result<Access, String> {
+    let Some(clients) = store.and_then(ClientStore::current) else {
+        return match authorize(peer_host, authorization) {
+            Some(reason) => Err(reason),
+            None if configured_token().is_some() => Ok(Access::shared()),
+            None => Ok(Access::local()),
+        };
+    };
+    let supplied = authorization.and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
+    if let Some(c) = clients.find(supplied) {
+        return Ok(Access::of(c));
+    }
+    match configured_token() {
+        Some(token) if ct_eq(supplied.as_bytes(), token.as_bytes()) => Ok(Access::shared()),
+        _ => Err("missing or unknown key".to_string()),
+    }
+}
+
+/// [`require_surface_auth`] with the keys of `clients.toml`.
+pub async fn require_key(State(clients): State<Arc<ClientStore>>, req: Request, next: Next) -> Response {
+    with_key(Some(&clients), req, next).await
+}
+
+async fn with_key(clients: Option<&ClientStore>, req: Request, next: Next) -> Response {
     // `ConnectInfo<SocketAddr>` is injected by `into_make_service_with_connect_info` on the
     // TCP serve. Absent ⇒ we can't identify the peer ⇒ fail closed (should not happen on the
     // TCP path, but denying is the safe default).
@@ -116,13 +162,13 @@ pub async fn require_surface_auth(req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0.ip().to_string());
     let authorization =
         req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let reason = match peer {
-        Some(host) => authorize(&host, authorization.as_deref()),
-        None => Some("could not determine peer address".to_string()),
+    let access = match peer {
+        Some(host) => access_for(clients, &host, authorization.as_deref()),
+        None => Err("could not determine peer address".to_string()),
     };
-    match reason {
-        None => next.run(req).await,
-        Some(reason) => {
+    match access {
+        Ok(access) => pass(access, req, next).await,
+        Err(reason) => {
             let msg = format!("unauthorized: {reason}");
             let body = if is_anthropic {
                 serde_json::json!({

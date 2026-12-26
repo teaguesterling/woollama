@@ -25,11 +25,21 @@ open:
   0600 Unix socket. Requests from any other peer are refused with 401 (a guard
   that also covers a reverse proxy or port forward re-exposing a loopback bind).
 - **Off-loopback requires auth, fail closed:** a non-loopback `WOOLLAMA_ADDRESS`
-  refuses to start unless [`WOOLLAMA_TOKEN`](environment.md) is set — the opt-in
+  refuses to start unless [`WOOLLAMA_TOKEN`](environment.md) is set or
+  [`clients.toml`](configuration.md#clientstoml) has a key — the opt-in
   widens *reach*, never *access*.
 - **With `WOOLLAMA_TOKEN` set:** every TCP request (loopback included) must send
   `Authorization: Bearer <token>` (constant-time compared). The Unix socket
   stays exempt: its mode-0600 permissions are the credential.
+- **With `clients.toml`:** each caller has its own key, which opens only the
+  inferencers and paths that its block names. The file holds SHA-256 hashes, so
+  it is not a secret. That is safe because `woollamad new-key` makes a key of 32
+  random bytes: never put the hash of a password that a person chose there. You
+  can stop one key without a change for the others. After you stop a key, check
+  the log for the `loaded` line: a file with a mistake leaves the old keys in
+  force. To put back an old version of the file can bring a stopped key back.
+- **A key is as secret as its way.** woollama speaks plain HTTP. On a network,
+  put TLS in front, or everyone on the path can read the key.
 
 **Implication:** a local process that can reach the socket or the loopback port
 can still use your configured providers (and your keys) — same-user local access
