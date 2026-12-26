@@ -582,3 +582,175 @@ async fn with_clients_a_router_without_the_key_layer_refuses() {
     assert_eq!(reqwest::get(format!("{base}/v1/tools")).await.unwrap().status(), 403);
     assert!(a.seen().is_empty() && b.seen().is_empty());
 }
+
+fn say(prompt: &str, stream: bool) -> Value {
+    json!({"model": "vendor/chat-1", "stream": stream, "messages": [{"role": "user", "content": prompt}]})
+}
+
+/// A stream that has begun: its first event has arrived.
+async fn open_stream(d: &Daemon, key: &str, prompt: &str) -> reqwest::Response {
+    let r = reqwest::Client::new().post(format!("{}/device-a/v1/chat/completions", d.base)).bearer_auth(key);
+    let mut r = r.json(&say(prompt, true)).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    r.chunk().await.unwrap().unwrap();
+    r
+}
+
+/// Poll until `status` comes back. The daemon sees a dropped client only at the next event.
+async fn until(d: &Daemon, key: &str, status: u16, wait: Duration) {
+    let end = Instant::now() + wait;
+    loop {
+        let (got, r) = d.call(key, "POST", "/device-a/v1/chat/completions", Some(say("hi", false))).await;
+        if got == status {
+            return;
+        }
+        assert!(Instant::now() < end, "still {got}, not {status}: {r}\n{}", d.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_key_with_a_limit_holds_no_more_requests_than_that() {
+    let (key, block) = client("web-app", "allow = [\"device-a\"]\nmax_requests = 2");
+    let (other, other_block) = client("laptop", ALLOW_A);
+    let d = daemon(Some(&(block + &other_block)), true).await;
+    let path = "/device-a/v1/chat/completions";
+
+    let short = open_stream(&d, &key, "short").await;
+    let long = open_stream(&d, &key, "long").await;
+    let r = reqwest::Client::new().post(format!("{}{path}", d.base)).bearer_auth(&key).json(&say("hi", false)).send().await.unwrap();
+    assert_eq!(r.status(), 429);
+    assert!(r.headers()["retry-after"].to_str().unwrap().parse::<u32>().unwrap() > 0);
+    let r: Value = r.json().await.unwrap();
+    assert_eq!(r["error"]["code"], "key_busy");
+    assert_eq!(r["error"]["message"], "The key \"web-app\" already has 2 requests running or waiting.");
+    d.line(&["POST", path, " 429 ", "key=web-app"]).await;
+    let (status, r) = d.call(&key, "POST", "/device-a/v1/messages", Some(say("hi", false))).await;
+    assert_eq!((status, r["type"].as_str(), r["error"]["type"].as_str()), (429, Some("error"), Some("rate_limit_error")), "{r}");
+
+    assert_eq!(d.call(&key, "GET", "/v1/models", None).await.0, 200, "a list is not a request for a model");
+    assert_eq!(d.call(&other, "POST", path, Some(say("hi", false))).await.0, 200, "another key has its own limit");
+
+    // The stream's last byte frees its place, not its first.
+    let text = short.text().await.unwrap();
+    assert!(text.contains("\"n\":2"), "{text}");
+    until(&d, &key, 200, Duration::from_secs(1)).await;
+    let short = open_stream(&d, &key, "long").await;
+    assert_eq!(d.call(&key, "POST", path, Some(say("hi", false))).await.0, 429);
+    // So does a client that goes away.
+    drop(long);
+    until(&d, &key, 200, Duration::from_secs(2)).await;
+    drop(short);
+}
+
+#[tokio::test]
+async fn an_answer_to_a_key_with_a_limit_keeps_its_length() {
+    let (key, block) = client("web-app", "allow = [\"device-a\"]\nmax_requests = 1");
+    let d = daemon(Some(&block), true).await;
+    let r = reqwest::Client::new().post(format!("{}/device-a/v1/chat/completions", d.base)).bearer_auth(&key).json(&say("hi", false));
+    let r = r.send().await.unwrap();
+    let length: usize = r.headers()["content-length"].to_str().unwrap().parse().unwrap();
+    assert_eq!(r.bytes().await.unwrap().len(), length);
+}
+
+fn sha256(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The plan is a file that Ansible writes: nobody restarts the router for a new key.
+const SOON: Duration = Duration::from_secs(4);
+
+#[tokio::test]
+async fn a_file_that_appears_is_read() {
+    let d = daemon(None, true).await;
+    let (key, block) = client("laptop", ALLOW_A);
+    assert_eq!(d.call(&key, "GET", "/v1/models", None).await.0, 401);
+    assert!(!d.log().contains("clients.toml"), "no file is no news:\n{}", d.log());
+    d.write_clients(&block);
+    until(&d, &key, 200, SOON).await;
+    let line = d.line(&["clients.toml loaded"]).await;
+    assert_eq!(line, format!("woollamad: clients.toml loaded sha256={} keys=1", sha256(&block)));
+    assert_eq!(d.call(&key, "POST", "/device-b/v1/chat/completions", Some(say("hi", false))).await.0, 403);
+    assert_eq!(d.call(TOKEN, "GET", "/v1/models", None).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_new_key_works_and_a_removed_key_stops() {
+    let (old, old_block) = client("old", ALLOW_A);
+    let (new, new_block) = client("new", ALLOW_A);
+    let d = daemon(Some(&old_block), false).await;
+    d.line(&["clients.toml loaded", &sha256(&old_block), "keys=1"]).await;
+    let mut running = open_stream(&d, &old, "long").await;
+    d.write_clients(&new_block);
+    until(&d, &new, 200, SOON).await;
+    assert_eq!(d.call(&old, "GET", "/v1/models", None).await.0, 401);
+    // What already runs is not cut.
+    for _ in 0..3 {
+        running.chunk().await.unwrap().expect("the stream was cut");
+    }
+}
+
+#[tokio::test]
+async fn a_limit_counts_on_across_a_change_of_the_file() {
+    let (key, block) = client("web-app", "allow = [\"device-a\"]\nmax_requests = 1");
+    let (other, other_block) = client("laptop", ALLOW_A);
+    let d = daemon(Some(&block), true).await;
+    let _running = open_stream(&d, &key, "long").await;
+    d.write_clients(&(block + &other_block));
+    until(&d, &other, 200, SOON).await;
+    assert_eq!(d.call(&key, "POST", "/device-a/v1/chat/completions", Some(say("hi", false))).await.0, 429);
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_used_keeps_the_old_keys() {
+    let (key, block) = client("laptop", ALLOW_A);
+    let d = daemon(Some(&block), true).await;
+    let kept = "woollamad: clients.toml NOT loaded, the old keys stay in force: ";
+    let mut before = 0;
+    for bad in [Some("[clients.x"), Some(""), Some("[clients.x]\nkind = \"host\"\nsha256 = \"short\"\nallow = []\n"), None] {
+        match bad {
+            Some(text) => d.write_clients(text),
+            None => std::fs::remove_file(d.dir.path().join("clients.toml")).unwrap(),
+        }
+        let end = Instant::now() + SOON;
+        while d.log().matches(kept).count() == before {
+            assert!(Instant::now() < end, "{bad:?}:\n{}", d.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        before += 1;
+        assert_eq!(d.call(&key, "GET", "/v1/models", None).await.0, 200, "{bad:?}");
+        assert_eq!(d.call("", "GET", "/v1/models", None).await.0, 401, "{bad:?}");
+    }
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(d.log().matches(kept).count(), before, "said more than once:\n{}", d.log());
+
+    // The good file again: it is in force already, and the log says that it is well again.
+    d.write_clients(&block);
+    let end = Instant::now() + SOON;
+    while d.log().matches("clients.toml loaded").count() < 2 {
+        assert!(Instant::now() < end, "{}", d.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_broken_file_at_start_stops_the_daemon() {
+    for bad in ["[clients.x", "", "[clients.x]\nkind = \"host\"\nsha256 = \"wlk_secret\"\nallow = []\n"] {
+        let (a, b) = (device().await, device().await);
+        let dir = tempfile::Builder::new().prefix("w").tempdir().unwrap();
+        config(dir.path(), &a, &b, Some(bad));
+        let out = Command::new("timeout")
+            .args(["10", env!("CARGO_BIN_EXE_woollamad")])
+            .env("WOOLLAMA_CONFIG_DIR", dir.path())
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("WOOLLAMA_EXAMPLES_DIR", "/nonexistent-for-test")
+            .env("WOOLLAMA_TOKEN", TOKEN)
+            .env("WOOLLAMA_ADDRESS", "127.0.0.1:0")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{bad:?}: {err}");
+        assert!(err.contains("clients.toml") && !err.contains("wlk_secret"), "{err}");
+    }
+}
