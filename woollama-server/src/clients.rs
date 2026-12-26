@@ -10,9 +10,15 @@
 //! The file holds hashes, so it can live in a repository. A plain SHA-256 is enough because a key is
 //! 32 random bytes: there is nothing to guess.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
 use base64::Engine as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub const FILE: &str = "clients.toml";
 pub const KEY_PREFIX: &str = "wlk_";
@@ -73,21 +79,91 @@ impl Clients {
 /// Not blocks, but `allow` can name them: both run models that cost money.
 const EXECUTORS: &[&str] = &["claude-code", "claude-agent"];
 
-/// The clients in force. A running daemon can swap the list.
-pub struct ClientStore(std::sync::RwLock<std::sync::Arc<Clients>>);
+/// The clients in force, and the places their requests hold.
+pub struct ClientStore {
+    path: PathBuf,
+    blocks: Vec<String>,
+    /// `None`: there is no file, and only `WOOLLAMA_TOKEN` and the loopback rule count.
+    current: RwLock<Option<Arc<Clients>>>,
+    /// For each client with a `max_requests`: that number, and its places.
+    places: Mutex<HashMap<String, (usize, Arc<Semaphore>)>>,
+}
 
 impl ClientStore {
-    pub fn new(clients: Clients) -> Self {
-        ClientStore(std::sync::RwLock::new(std::sync::Arc::new(clients)))
+    /// Read the file. A broken one lets nobody in: `main` refuses to start on it before this.
+    pub fn open(blocks: &[String]) -> Self {
+        let current = load(blocks).unwrap_or_else(|e| {
+            eprintln!("woollamad: {e}");
+            Some(Clients { list: Vec::new(), file_sha256: String::new() })
+        });
+        let store = ClientStore {
+            path: path(),
+            blocks: blocks.to_vec(),
+            current: RwLock::new(None),
+            places: Mutex::default(),
+        };
+        if let Some(c) = current {
+            store.set(c);
+        }
+        store
     }
-    pub fn current(&self) -> std::sync::Arc<Clients> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+
+    pub fn current(&self) -> Option<Arc<Clients>> {
+        self.current.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set(&self, clients: Clients) {
+        eprintln!("woollamad: {FILE} loaded sha256={} keys={}", clients.file_sha256, clients.list.len());
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(clients));
+    }
+
+    /// A place for one more request of this client. `None`: it has `max` already.
+    pub fn place(&self, name: &str, max: usize) -> Option<OwnedSemaphorePermit> {
+        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = places.entry(name.to_string()).or_insert_with(|| (max, Arc::new(Semaphore::new(max))));
+        if entry.0 != max {
+            *entry = (max, Arc::new(Semaphore::new(max)));
+        }
+        entry.1.clone().try_acquire_owned().ok()
     }
 }
 
-/// `None` when there is no file: then only `WOOLLAMA_TOKEN` and the loopback rule count.
+const EVERY: Duration = Duration::from_secs(2);
+
+/// Read the file again when it changes, so that a new key or a stopped key needs no restart. A file
+/// that cannot be used, or that is gone, changes nothing: it must not lock everybody out.
+pub async fn watch(store: Arc<ClientStore>) {
+    const GONE: &str = "the file is gone";
+    let mut seen = store.current().map_or(GONE.to_string(), |c| c.file_sha256.clone());
+    loop {
+        tokio::time::sleep(EVERY).await;
+        let read = std::fs::read(&store.path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => GONE.to_string(),
+            _ => e.to_string(),
+        });
+        let now = match &read {
+            Ok(bytes) => hex(&Sha256::digest(bytes)),
+            Err(e) => e.clone(),
+        };
+        if now == seen {
+            continue;
+        }
+        seen = now;
+        let text = read.and_then(|b| String::from_utf8(b).map_err(|_| "it is not text".to_string()));
+        match text.and_then(|t| parse(&t, &store.blocks)) {
+            Ok(clients) => store.set(clients),
+            Err(why) => eprintln!("woollamad: {FILE} NOT loaded, the old keys stay in force: {why}"),
+        }
+    }
+}
+
+fn path() -> PathBuf {
+    woollama_engine::config_dir().join(FILE)
+}
+
+/// `None` when there is no file.
 pub fn load(blocks: &[String]) -> Result<Option<Clients>, String> {
-    match std::fs::read_to_string(woollama_engine::config_dir().join(FILE)) {
+    match std::fs::read_to_string(path()) {
         Ok(text) => parse(&text, blocks).map(Some),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{FILE}: {e}")),

@@ -23,6 +23,10 @@
 
 ### Features
 
+- **A key for each caller: `clients.toml`.** Each key opens only the inferencers in its `allow`, and not
+  the paths that run tools, unless it has `full`. `max_requests` limits what one key can hold. The access
+  log says `key=<name>`. `woollamad` reads the file again when it changes, so a key can be added or
+  stopped without a restart. `woollamad new-key NAME` makes one. Without the file nothing changes.
 - **An address for each configured inferencer: `/<name>/v1`.** Chat, messages, embeddings and images,
   with the backend's own model ids and no prefix. It shares the queue of `/v1`, so `parallel` holds
   over both.

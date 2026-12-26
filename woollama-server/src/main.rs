@@ -99,9 +99,9 @@ async fn main() {
     // Fail closed: refuse to bind a non-loopback address without an auth token, rather than
     // silently exposing an unauthenticated surface to the network. No-op for the default
     // (loopback) bind and for any token-bearing deployment.
-    // With clients every request needs a key, so any address is as safe as with a token.
+    // With clients, every request needs a key, so any address is as safe as with a token.
     let clients = state.clients.clone();
-    if let (None, Err(e)) = (&clients, woollama_server::auth::check_bind_allowed(&host)) {
+    if let (None, Err(e)) = (clients.current(), woollama_server::auth::check_bind_allowed(&host)) {
         eprintln!("woollamad: {e}");
         std::process::exit(1);
     }
@@ -129,10 +129,11 @@ async fn main() {
     let backends = state.pattern_backends.clone(); // for graceful shutdown (e.g. kill managed fabric)
     let app = woollama_server::router(state);
     // TCP surface is access-controlled: apply the auth layer and serve with peer ConnectInfo so
-    // the layer can see the client IP. The UDS app carries NO auth layer — the mode-0600 socket is
+    // the layer can see the client IP. The UDS app asks for no key — the mode-0600 socket is
     // the credential — so local MCP clients (panel/CLI/cosmic-fabric) stay exempt.
     let app_tcp =
-        app.clone().layer(axum::middleware::from_fn_with_state(clients, woollama_server::auth::require_key));
+        app.clone().layer(axum::middleware::from_fn_with_state(clients.clone(), woollama_server::auth::require_key));
+    tokio::spawn(woollama_server::clients::watch(clients));
     let tcp_task = tokio::spawn(async move {
         axum::serve(tcp, app_tcp.into_make_service_with_connect_info::<SocketAddr>()).await
     });

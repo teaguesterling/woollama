@@ -182,7 +182,7 @@ async fn answer(State(seen): State<Arc<Mutex<Vec<String>>>>, req: Request) -> Re
     }
     if body["stream"] == true {
         // One event each 200 ms, until the client goes away or the prompt says "short".
-        let n = if body["messages"][0]["content"] == "short" { 3 } else { 1000 };
+        let n = if body["messages"][0]["content"] == "short" { 15 } else { 1000 };
         let events = futures::stream::iter(0..n).then(|i| async move {
             tokio::time::sleep(Duration::from_millis(200)).await;
             Ok::<_, std::io::Error>(format!("data: {{\"n\":{i}}}\n\n"))
@@ -633,7 +633,7 @@ async fn a_key_with_a_limit_holds_no_more_requests_than_that() {
 
     // The stream's last byte frees its place, not its first.
     let text = short.text().await.unwrap();
-    assert!(text.contains("\"n\":2"), "{text}");
+    assert!(text.contains("\"n\":14"), "{text}");
     until(&d, &key, 200, Duration::from_secs(1)).await;
     let short = open_stream(&d, &key, "long").await;
     assert_eq!(d.call(&key, "POST", path, Some(say("hi", false))).await.0, 429);

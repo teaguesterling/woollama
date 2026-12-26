@@ -116,7 +116,7 @@ pub fn authorize(peer_host: &str, authorization: Option<&str>) -> Option<String>
 /// (peer address + `Authorization` header) and either short-circuits a 401 or calls
 /// `next` — it never touches the response body, so SSE streams pass through unbuffered.
 pub async fn require_surface_auth(req: Request, next: Next) -> Response {
-    require_key(State(None), req, next).await
+    with_key(None, req, next).await
 }
 
 /// The layer of the unix socket: the mode-0600 file is the credential.
@@ -131,8 +131,8 @@ async fn pass(access: Access, mut req: Request, next: Next) -> Response {
 }
 
 /// The key decides: a client's own access, or everything for `WOOLLAMA_TOKEN`.
-fn access_for(clients: Option<&ClientStore>, peer_host: &str, authorization: Option<&str>) -> Result<Access, String> {
-    let Some(clients) = clients else {
+fn access_for(store: Option<&ClientStore>, peer_host: &str, authorization: Option<&str>) -> Result<Access, String> {
+    let Some(clients) = store.and_then(ClientStore::current) else {
         return match authorize(peer_host, authorization) {
             Some(reason) => Err(reason),
             None if configured_token().is_some() => Ok(Access::shared()),
@@ -140,7 +140,7 @@ fn access_for(clients: Option<&ClientStore>, peer_host: &str, authorization: Opt
         };
     };
     let supplied = authorization.and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
-    if let Some(c) = clients.current().find(supplied) {
+    if let Some(c) = clients.find(supplied) {
         return Ok(Access::of(c));
     }
     match configured_token() {
@@ -150,7 +150,11 @@ fn access_for(clients: Option<&ClientStore>, peer_host: &str, authorization: Opt
 }
 
 /// [`require_surface_auth`] with the keys of `clients.toml`.
-pub async fn require_key(State(clients): State<Option<Arc<ClientStore>>>, req: Request, next: Next) -> Response {
+pub async fn require_key(State(clients): State<Arc<ClientStore>>, req: Request, next: Next) -> Response {
+    with_key(Some(&clients), req, next).await
+}
+
+async fn with_key(clients: Option<&ClientStore>, req: Request, next: Next) -> Response {
     // `ConnectInfo<SocketAddr>` is injected by `into_make_service_with_connect_info` on the
     // TCP serve. Absent ⇒ we can't identify the peer ⇒ fail closed (should not happen on the
     // TCP path, but denying is the safe default).
@@ -159,7 +163,7 @@ pub async fn require_key(State(clients): State<Option<Arc<ClientStore>>>, req: R
     let authorization =
         req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_string);
     let access = match peer {
-        Some(host) => access_for(clients.as_deref(), &host, authorization.as_deref()),
+        Some(host) => access_for(clients, &host, authorization.as_deref()),
         None => Err("could not determine peer address".to_string()),
     };
     match access {

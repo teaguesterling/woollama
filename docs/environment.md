@@ -23,8 +23,8 @@ Required only to *use* (or live-`discover`) the matching cloud provider.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `WOOLLAMA_ADDRESS` | *(unset)* | Override the bind address (`host[:port]`). **The only way to bind off-loopback** (e.g. `0.0.0.0:8000`) — opt-in, since the router holds API keys. A non-loopback bind additionally **requires `WOOLLAMA_TOKEN`**; woollama refuses to start otherwise (fail closed). |
-| `WOOLLAMA_TOKEN` | *(unset)* | Surface auth token for `/v1/*` and `/mcp`. When set, **every TCP request** must send `Authorization: Bearer <token>` — loopback included; the Unix socket stays exempt (its mode-0600 permissions are the credential). When unset, only local peers (loopback TCP / the Unix socket) are served. Required to bind off-loopback. |
+| `WOOLLAMA_ADDRESS` | *(unset)* | Override the bind address (`host[:port]`). **The only way to bind off-loopback** (e.g. `0.0.0.0:8000`) — opt-in, since the router holds API keys. A non-loopback bind additionally **requires `WOOLLAMA_TOKEN` or a [`clients.toml`](configuration.md#clientstoml)**; woollama refuses to start otherwise (fail closed). |
+| `WOOLLAMA_TOKEN` | *(unset)* | Surface auth token for `/v1/*` and `/mcp`. When set, **every TCP request** must send `Authorization: Bearer <token>` — loopback included; the Unix socket stays exempt (its mode-0600 permissions are the credential). When unset, only local peers (loopback TCP / the Unix socket) are served. Required to bind off-loopback, unless there is a [`clients.toml`](configuration.md#clientstoml). It opens everything, beside the keys of that file. |
 | `XDG_RUNTIME_DIR` | `/tmp` fallback | Where the Unix socket (`woollama.sock`, mode 0600) and the address file (`woollama.addr`) are written. |
 
 ## Backends & config

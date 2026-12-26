@@ -215,8 +215,8 @@ pub struct AppState {
     pub inferencers: engine::Registry,
     /// The inferencers somebody wrote in `inferencers.toml`, sorted: each has an address, `/<name>/v1`.
     pub blocks: Vec<String>,
-    /// `clients.toml`, if there is one.
-    pub clients: Option<Arc<clients::ClientStore>>,
+    /// The keys of `clients.toml`.
+    pub clients: Arc<clients::ClientStore>,
     /// Models the operator refuses, by inferencer, each with the reason.
     pub blocked: HashMap<String, config::Blocked>,
     /// What each device has installed.
@@ -354,12 +354,7 @@ pub async fn build_state() -> AppState {
     // ONLY place backends are constructed, and it names no concrete backend type (see
     // `pattern_backend::register_all`). Registration order = dispatch order after native recipes.
     let pattern_backends = pattern_backend::register_all().await;
-    // `main` refuses to start on a broken file. If one gets here all the same, no key is good.
-    let clients = clients::load(&blocks).unwrap_or_else(|e| {
-        eprintln!("woollamad: {e}");
-        Some(clients::Clients { list: Vec::new(), file_sha256: String::new() })
-    });
-    let clients = clients.map(|c| Arc::new(clients::ClientStore::new(c)));
+    let clients = Arc::new(clients::ClientStore::open(&blocks));
     AppState {
         recipes,
         registry,

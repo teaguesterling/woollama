@@ -6,13 +6,15 @@
 
 use std::sync::Arc;
 
+use axum::body::{Body, HttpBody};
 use axum::extract::{Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+use futures::StreamExt;
 
 use crate::clients::Client;
-use crate::{coded, config, AppState};
+use crate::{coded, config, to_anthropic_error, AppState};
 
 #[derive(Clone, Debug)]
 pub struct Access {
@@ -22,6 +24,7 @@ pub struct Access {
     pub allow: Option<Vec<String>>,
     pub full: bool,
     pub page: bool,
+    pub max_requests: Option<usize>,
 }
 
 tokio::task_local! {
@@ -31,21 +34,21 @@ tokio::task_local! {
 impl Access {
     /// A caller on the unix socket or on stdio, or on loopback where nothing asks for a key.
     pub fn local() -> Self {
-        Access { name: None, allow: None, full: true, page: false }
+        Access { name: None, allow: None, full: true, page: false, max_requests: None }
     }
     /// `WOOLLAMA_TOKEN`.
     pub fn shared() -> Self {
         Access { name: Some(crate::clients::SHARED.to_string()), ..Access::local() }
     }
     pub fn of(c: &Client) -> Self {
-        Access { name: Some(c.name.clone()), allow: Some(c.allow.clone()), full: c.full, page: c.page }
+        Access { name: Some(c.name.clone()), allow: Some(c.allow.clone()), full: c.full, page: c.page, max_requests: c.max_requests }
     }
     /// The request being served. When there are clients and nothing decided, it may use nothing: a
     /// listener without the key layer must not be the open one.
     pub(crate) fn current(state: &AppState) -> Self {
-        ACCESS.try_with(Clone::clone).unwrap_or_else(|_| match &state.clients {
+        ACCESS.try_with(Clone::clone).unwrap_or_else(|_| match state.clients.current() {
             None => Access::local(),
-            Some(_) => Access { name: None, allow: Some(Vec::new()), full: false, page: false },
+            Some(_) => Access { name: None, allow: Some(Vec::new()), full: false, page: false, max_requests: None },
         })
     }
     pub fn may_use(&self, block: &str) -> bool {
@@ -99,5 +102,25 @@ pub(crate) async fn gate(State(state): State<Arc<AppState>>, req: Request, next:
         let what = req.uri().path().chars().take(100).collect::<String>();
         return coded(StatusCode::FORBIDDEN, "needs_full", access.needs_full(&what), "permission_error");
     }
-    next.run(req).await
+    let (Some(max), Some(name)) = (access.max_requests.filter(|_| req.method() == Method::POST), &access.name) else {
+        return next.run(req).await;
+    };
+    let Some(place) = state.clients.place(name, max) else {
+        let requests = if max == 1 { "request" } else { "requests" };
+        let message = format!("The key \"{name}\" already has {max} {requests} running or waiting.");
+        let mut busy = coded(StatusCode::TOO_MANY_REQUESTS, "key_busy", message, "rate_limit_error");
+        busy.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return if req.uri().path().ends_with("/messages") { to_anthropic_error(busy).await } else { busy };
+    };
+    // The place is free again when the last byte is out, or the client is gone.
+    let mut resp = next.run(req).await;
+    if let Some(n) = resp.body().size_hint().exact() {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, n.into()); // a stream does not know it
+    }
+    resp.map(|body| {
+        Body::from_stream(body.into_data_stream().map(move |part| {
+            let _held = &place;
+            part
+        }))
+    })
 }
