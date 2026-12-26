@@ -284,6 +284,9 @@ async fn daemon(clients: Option<&str>, token: bool) -> Daemon {
         .env("WOOLLAMA_EXAMPLES_DIR", "/nonexistent-for-test")
         .env("WOOLLAMA_ADDRESS", "127.0.0.1:0")
         .env_remove("WOOLLAMA_TOKEN")
+        // A hole in the checks must not start a real `claude` or spend real money.
+        .env("PATH", "/nonexistent-for-test")
+        .env_remove("ANTHROPIC_API_KEY")
         .stdout(std::process::Stdio::null())
         .stderr(log);
     if token {
@@ -514,6 +517,16 @@ async fn full_opens_paths_and_not_devices() {
     let (status, r) = d.call(&key, "POST", "/v1/responses", Some(json!({"conversation": conv["id"], "input": "x"}))).await;
     assert_eq!((status, r["error"]["code"].as_str()), (403, Some("not_allowed")), "{r}");
 
+    // Its `backend` decides what runs, whatever its model says.
+    for (backend, name) in [("claude-resume", "claude-code"), ("managed-agents", "claude-agent")] {
+        let body = json!({"model": "device-a/vendor/chat-1", "backend": backend});
+        let (status, conv) = d.call(&key, "POST", "/v1/conversations", Some(body)).await;
+        assert_eq!(status, 201, "{conv}");
+        let (status, r) = d.call(&key, "POST", "/v1/responses", Some(json!({"conversation": conv["id"], "input": "x"}))).await;
+        assert_eq!((status, r["error"]["code"].as_str()), (403, Some("not_allowed")), "{backend}: {r}");
+        assert!(r.to_string().contains(name), "{r}");
+    }
+
     // The same recipe through the `chat` tool of /mcp, where another task runs the call.
     let c = reqwest::Client::new();
     let mcp = |session: Option<String>, body: Value| {
@@ -556,11 +569,30 @@ async fn lists_and_errors_do_not_name_what_a_key_may_not_use() {
         assert!(text.contains("(device-a)"), "{path}: {text}");
     }
 
+    // A refusal is the same for a device that exists and for one that does not.
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/embeddings", "/v1/images/generations"] {
+        for name in ["device-b", "nosuch"] {
+            let r = reqwest::Client::new().post(format!("{}{path}", d.base)).bearer_auth(&key).json(&ask(&format!("{name}/x")));
+            let r = r.send().await.unwrap();
+            assert_eq!(r.status(), 403);
+            assert!(!r.headers().keys().any(|h| h.as_str().starts_with("x-woollama-")), "{path} {name}: {:?}", r.headers());
+        }
+    }
     let (_, r) = d.call(&key, "GET", "/device-x/v1/models", None).await;
     assert!(!r.to_string().contains("device-b"), "{r}");
     let (_, all) = d.call(TOKEN, "GET", "/v1/models", None).await;
     let text = all.to_string();
     assert!(text.contains("device-b/") && text.contains("woollama/tidy"), "the shared token sees everything: {text}");
+}
+
+#[tokio::test]
+async fn an_allowed_name_without_an_address_does_not_list_the_devices() {
+    let (key, block) = client("laptop", "allow = [\"device-a\", \"openai\"]");
+    let d = daemon(Some(&block), true).await;
+    let (status, r) = d.call(&key, "GET", "/openai/v1/models", None).await;
+    assert_eq!((status, r["error"]["code"].as_str()), (404, Some("unknown_device")), "{r}");
+    let text = r.to_string();
+    assert!(text.contains("device-a") && !text.contains("device-b"), "{text}");
 }
 
 /// A listener that somebody adds without the key layer must not be open.
@@ -659,7 +691,7 @@ fn sha256(text: &str) -> String {
 }
 
 /// The plan is a file that Ansible writes: nobody restarts the router for a new key.
-const SOON: Duration = Duration::from_secs(4);
+const SOON: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn a_file_that_appears_is_read() {
@@ -752,5 +784,63 @@ async fn a_broken_file_at_start_stops_the_daemon() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{bad:?}: {err}");
         assert!(err.contains("clients.toml") && !err.contains("wlk_secret"), "{err}");
+    }
+}
+
+/// An editor or a copy writes in pieces, and a piece can be a good file with a key less.
+#[tokio::test]
+async fn a_file_that_is_still_being_written_is_not_read() {
+    let (key, block) = client("laptop", ALLOW_A);
+    let (other, other_block) = client("web-app", ALLOW_A);
+    let whole = block.clone() + &other_block;
+    let d = daemon(Some(&whole), true).await;
+    for i in 0..30 {
+        d.write_clients(&format!("{block}# {}\n", "x".repeat(i)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let last = whole + "# done\n";
+    d.write_clients(&last);
+    d.line(&["clients.toml loaded", &sha256(&last)]).await;
+    assert_eq!(d.log().matches("clients.toml loaded").count(), 2, "{}", d.log());
+    for k in [&key, &other] {
+        assert_eq!(d.call(k, "GET", "/v1/models", None).await.0, 200);
+    }
+}
+
+/// One deploy adds a device and stops a key. The new device must not keep the stopped key alive.
+#[tokio::test]
+async fn a_new_device_in_allow_does_not_block_the_reload() {
+    let (old, old_block) = client("old", ALLOW_A);
+    let (new, new_block) = client("new", "allow = [\"device-a\", \"device-c\"]");
+    let d = daemon(Some(&old_block), true).await;
+    let file = d.dir.path().join("inferencers.toml");
+    let more = std::fs::read_to_string(&file).unwrap() + &format!("[inferencers.device-c]\nbase_url = \"{}/v1\"\n", d.a.url);
+    std::fs::write(&file, more).unwrap();
+    d.write_clients(&new_block);
+    until(&d, &new, 200, SOON).await;
+    assert_eq!(d.call(&old, "GET", "/v1/models", None).await.0, 401);
+}
+
+#[test]
+fn the_key_of_an_unset_variable_is_refused() {
+    let text = format!("[clients.x]\nkind = \"host\"\nsha256 = \"{}\"\nallow = []\n", sha256(""));
+    let e = parse(&text, &[]).unwrap_err();
+    assert!(e.contains("empty"), "{e}");
+}
+
+#[test]
+fn a_key_in_the_wrong_place_is_not_repeated() {
+    let (key, _) = new_key("x");
+    let hash = sha256("x");
+    for text in [
+        format!("[clients.{key}]\nkind = \"host\"\nsha256 = \"{hash}\"\nallow = []\n"),
+        format!("[clients.x]\nkind = \"{key}\"\nsha256 = \"{hash}\"\nallow = []\n"),
+        format!("[clients.x]\nkind = \"host\"\nsha256 = \"{key}\"\nallow = []\n"),
+        format!("[clients.x]\nkind = \"host\"\nsha256 = \"{hash}\"\nallow = [\"{key}\"]\n"),
+        format!("[clients.x]\n{key} = 1\nkind = \"host\"\nsha256 = \"{hash}\"\nallow = []\n"),
+        format!("[{key}]\n[clients.x]\nkind = \"host\"\nsha256 = \"{hash}\"\nallow = []\n"),
+    ] {
+        let e = parse(&text, &[]).unwrap_err();
+        assert!(!e.contains(&key[4..]) && e.contains("clients.toml"), "{e}");
     }
 }
