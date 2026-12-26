@@ -70,6 +70,21 @@ impl Clients {
     }
 }
 
+/// Not blocks, but `allow` can name them: both run models that cost money.
+const EXECUTORS: &[&str] = &["claude-code", "claude-agent"];
+
+/// The clients in force. A running daemon can swap the list.
+pub struct ClientStore(std::sync::RwLock<std::sync::Arc<Clients>>);
+
+impl ClientStore {
+    pub fn new(clients: Clients) -> Self {
+        ClientStore(std::sync::RwLock::new(std::sync::Arc::new(clients)))
+    }
+    pub fn current(&self) -> std::sync::Arc<Clients> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
 /// `None` when there is no file: then only `WOOLLAMA_TOKEN` and the loopback rule count.
 pub fn load(blocks: &[String]) -> Result<Option<Clients>, String> {
     match std::fs::read_to_string(woollama_engine::config_dir().join(FILE)) {
@@ -98,7 +113,7 @@ pub fn parse(text: &str, blocks: &[String]) -> Result<Clients, String> {
         if let Some(twin) = list.iter().find(|c| c.hash == hash) {
             return Err(bad(format!("has the same key as [clients.{}]", twin.name)));
         }
-        if let Some(b) = e.allow.iter().find(|b| !blocks.contains(b) && woollama_engine::get_inferencer(b).is_none()) {
+        if let Some(b) = e.allow.iter().find(|b| !blocks.contains(b) && !EXECUTORS.contains(&b.as_str()) && woollama_engine::get_inferencer(b).is_none()) {
             return Err(bad(format!("'allow' names {b:?}, which is not in inferencers.toml")));
         }
         if e.page && (e.full || !e.allow.is_empty()) {

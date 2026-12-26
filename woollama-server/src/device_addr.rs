@@ -34,6 +34,10 @@ async fn serve(State(state): State<Arc<AppState>>, Path((name, rest)): Path<(Str
 }
 
 async fn dispatch(state: Arc<AppState>, name: &str, rest: &str, req: Request) -> Response {
+    let access = crate::access::Access::current(&state);
+    if !access.may_use(name) {
+        return crate::engine_err_response(crate::not_allowed(&access, name));
+    }
     if !state.blocks.iter().any(|b| b == name) {
         return coded(
             StatusCode::NOT_FOUND,

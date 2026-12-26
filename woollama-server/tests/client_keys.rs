@@ -172,12 +172,13 @@ async fn answer(State(seen): State<Arc<Mutex<Vec<String>>>>, req: Request) -> Re
     seen.lock().unwrap().push(path.clone());
     let bytes = axum::body::to_bytes(req.into_body(), 1 << 20).await.unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let id = "vendor/chat-1";
+    let ids = ["vendor/chat-1", "vendor/embed-1", "vendor/image-1"];
     if path.ends_with("/running") {
-        return Json(json!({"running": [id], "instances": {"running": [{"model_id": id, "status": "running"}]}})).into_response();
+        let rows = ids.map(|id| json!({"model_id": id, "status": "running"}));
+        return Json(json!({"running": ids, "instances": {"running": rows}})).into_response();
     }
     if path == "/api/v1/models/" {
-        return Json(json!([{"model_id": id, "type": "Text Generation"}, {"model_id": "vendor/embed-1", "type": "Text Embedding"}, {"model_id": "vendor/image-1", "type": "Text-to-Image"}])).into_response();
+        return Json(json!([{"model_id": ids[0], "type": "Text Generation"}, {"model_id": ids[1], "type": "Text Embedding"}, {"model_id": ids[2], "type": "Text-to-Image"}])).into_response();
     }
     if body["stream"] == true {
         // One event each 200 ms, until the client goes away or the prompt says "short".
@@ -222,12 +223,14 @@ impl Daemon {
     fn log(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
     }
-    /// Wait for a line of the log that holds every one of `parts`.
+    /// Wait for a line of the log that holds every one of `parts`. Only a whole line: the daemon
+    /// writes one in pieces.
     async fn line(&self, parts: &[&str]) -> String {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             let log = self.log();
-            if let Some(l) = log.lines().find(|l| parts.iter().all(|p| l.contains(p))) {
+            let whole = log.rfind('\n').map_or("", |end| &log[..end]);
+            if let Some(l) = whole.lines().find(|l| parts.iter().all(|p| l.contains(p))) {
                 return l.to_string();
             }
             assert!(Instant::now() < end, "no line with {parts:?} in:\n{log}");
@@ -261,7 +264,7 @@ fn config(dir: &std::path::Path, a: &Device, b: &Device, clients: Option<&str>) 
         format!("[inferencers.{n}]\nbase_url = \"{u}/v1\"\nanthropic_base_url = \"{u}/v1\"\nmanagement_url = \"{u}\"\nparallel = 4\nvirtual = {{ default = \"vendor/chat-1\" }}\n", u = d.url)
     };
     std::fs::write(dir.join("mcp.json"), r#"{"mcpServers": {}}"#).unwrap();
-    std::fs::write(dir.join("recipes.toml"), "[recipes.tidy]\ninferencer = \"device-b/vendor/chat-1\"\nsystem = \"Tidy.\"\n").unwrap();
+    std::fs::write(dir.join("recipes.toml"), "[recipes.tidy]\ninferencer = \"device-b/vendor/chat-1\"\nsystem = \"Tidy.\"\n[recipes.paid]\ninferencer = \"claude-code/x\"\nsystem = \"P.\"\n").unwrap();
     std::fs::write(dir.join("inferencers.toml"), block("device-a", a) + &block("device-b", b)).unwrap();
     if let Some(c) = clients {
         std::fs::write(dir.join("clients.toml"), c).unwrap();
@@ -382,7 +385,7 @@ async fn an_address_on_the_network_needs_a_token_or_a_client() {
         let end = Instant::now() + Duration::from_secs(5);
         let started = loop {
             let text = std::fs::read_to_string(dir.path().join("log")).unwrap();
-            if text.contains("HTTP loopback:") {
+            if text.contains("HTTP loopback: ") {
                 break true;
             }
             if child.try_wait().unwrap().is_some() {
@@ -412,7 +415,8 @@ async fn a_key_without_full_reaches_a_fixed_list_of_paths() {
         let body = (method == "POST").then(|| json!({}));
         let (status, r) = d.call(&key, method, path, body.clone()).await;
         assert_eq!((status, r["error"]["code"].as_str()), (403, Some("needs_full")), "{method} {path}: {r}");
-        assert_ne!(d.call(&admin, method, path, body).await.0, 403, "full: {method} {path}");
+        let r = d.call(&admin, method, path, body).await.1;
+        assert_ne!(r["error"]["code"], "needs_full", "full: {method} {path}");
     }
     d.line(&["GET /v1/tools 403", "key=laptop"]).await;
 
@@ -495,11 +499,20 @@ async fn full_opens_paths_and_not_devices() {
         ("/v1/responses", json!({"model": "woollama/tidy", "input": "x"})),
         ("/v1/responses", json!({"model": "device-b/vendor/chat-1", "input": "x"})),
         ("/v1/responses", json!({"model": "claude-code/x", "input": "x"})),
+        ("/v1/responses", json!({"model": "woollama/paid", "input": "x"})),
+        ("/v1/responses", json!({"model": "woollama/paid", "input": "x", "stream": true})),
+        ("/v1/chat/completions", ask("woollama/paid")),
     ] {
         let (status, r) = d.call(&key, "POST", path, Some(body.clone())).await;
         assert_eq!((status, r["error"]["code"].as_str()), (403, Some("not_allowed")), "{path} {body}: {r}");
     }
     assert_eq!(d.b.seen(), Vec::<String>::new());
+
+    // The model of a stored conversation is checked too, though the request does not name it.
+    let (status, conv) = d.call(TOKEN, "POST", "/v1/conversations", Some(json!({"model": "claude-code/x"}))).await;
+    assert_eq!(status, 201, "{conv}");
+    let (status, r) = d.call(&key, "POST", "/v1/responses", Some(json!({"conversation": conv["id"], "input": "x"}))).await;
+    assert_eq!((status, r["error"]["code"].as_str()), (403, Some("not_allowed")), "{r}");
 
     // The same recipe through the `chat` tool of /mcp, where another task runs the call.
     let c = reqwest::Client::new();
@@ -534,6 +547,14 @@ async fn lists_and_errors_do_not_name_what_a_key_may_not_use() {
     assert_eq!((status, r["error"]["code"].as_str()), (404, Some("model_not_installed")), "{r}");
     assert!(!r.to_string().contains("device-b"), "{r}");
     assert_eq!(d.b.seen(), Vec::<String>::new(), "device-b was asked");
+
+    // No model at all is the old mistake, and its answer lists the names.
+    for path in ["/v1/chat/completions", "/v1/messages", "/v1/embeddings", "/v1/images/generations"] {
+        let (status, r) = d.call(&key, "POST", path, Some(json!({"messages": []}))).await;
+        assert_eq!(status, 400, "{path}: {r}");
+        let text = r.to_string();
+        assert!(text.contains("(device-a)"), "{path}: {text}");
+    }
 
     let (_, r) = d.call(&key, "GET", "/device-x/v1/models", None).await;
     assert!(!r.to_string().contains("device-b"), "{r}");
