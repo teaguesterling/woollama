@@ -129,14 +129,17 @@ impl ClientStore {
 }
 
 const EVERY: Duration = Duration::from_secs(2);
+/// A changed file must stay the same for this long: half a file can be a good file with a key less.
+const SETTLED: Duration = Duration::from_millis(500);
 
 /// Read the file again when it changes, so that a new key or a stopped key needs no restart. A file
 /// that cannot be used, or that is gone, changes nothing: it must not lock everybody out.
 pub async fn watch(store: Arc<ClientStore>) {
     const GONE: &str = "the file is gone";
+    let mut changed: Option<String> = None;
     let mut seen = store.current().map_or(GONE.to_string(), |c| c.file_sha256.clone());
     loop {
-        tokio::time::sleep(EVERY).await;
+        tokio::time::sleep(if changed.is_some() { SETTLED } else { EVERY }).await;
         let read = std::fs::read(&store.path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => GONE.to_string(),
             _ => e.to_string(),
@@ -146,11 +149,20 @@ pub async fn watch(store: Arc<ClientStore>) {
             Err(e) => e.clone(),
         };
         if now == seen {
+            changed = None;
             continue;
         }
+        if changed.as_ref() != Some(&now) {
+            changed = Some(now);
+            continue;
+        }
+        changed = None;
         seen = now;
         let text = read.and_then(|b| String::from_utf8(b).map_err(|_| "it is not text".to_string()));
-        match text.and_then(|t| parse(&t, &store.blocks)) {
+        // The names as inferencers.toml has them now: a new device in `allow` must not keep a stopped
+        // key alive. The device itself works after a restart.
+        let blocks = crate::config::load_blocks().unwrap_or_else(|_| store.blocks.clone());
+        match text.and_then(|t| parse(&t, &blocks)) {
             Ok(clients) => store.set(clients),
             Err(why) => eprintln!("woollamad: {FILE} NOT loaded, the old keys stay in force: {why}"),
         }
@@ -170,7 +182,15 @@ pub fn load(blocks: &[String]) -> Result<Option<Clients>, String> {
     }
 }
 
+/// The error goes to the log, so it must not repeat a key that somebody put in the wrong place.
 pub fn parse(text: &str, blocks: &[String]) -> Result<Clients, String> {
+    parse_file(text, blocks).map_err(|e| match e.contains(KEY_PREFIX) {
+        true => format!("{FILE}: a key ({KEY_PREFIX}…) stands in it. It holds only hashes: make a new key, this one is not secret now"),
+        false => e,
+    })
+}
+
+fn parse_file(text: &str, blocks: &[String]) -> Result<Clients, String> {
     // `message()`, not the whole error: that one quotes the line, and somebody may have put a key there.
     let mut doc: toml::Table = toml::from_str(text).map_err(|e| format!("{FILE}: {}", e.message()))?;
     let table = match doc.remove("clients") {
@@ -186,6 +206,9 @@ pub fn parse(text: &str, blocks: &[String]) -> Result<Clients, String> {
         check_name(&name).map_err(|why| format!("{FILE}: {why}"))?;
         let e: Entry = value.try_into().map_err(|e: toml::de::Error| bad(e.message().to_string()))?;
         let hash = unhex(&e.sha256).ok_or_else(|| bad("'sha256' must be 64 hex characters: the hash of the key, not the key".into()))?;
+        if hash[..] == Sha256::digest(b"")[..] {
+            return Err(bad("'sha256' is the hash of an empty key".into()));
+        }
         if let Some(twin) = list.iter().find(|c| c.hash == hash) {
             return Err(bad(format!("has the same key as [clients.{}]", twin.name)));
         }

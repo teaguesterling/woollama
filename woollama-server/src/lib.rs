@@ -2092,7 +2092,8 @@ async fn messages_create_inner(
 fn served_route(state: &AppState, body: &Value) -> Option<(String, String)> {
     let model = body.get("model").and_then(Value::as_str)?;
     let (provider, bare) = model.split_once('/')?;
-    if provider == "woollama" {
+    // A refusal must not tell, by its headers, that the name exists.
+    if provider == "woollama" || !access::Access::current(state).may_use(provider) {
         return None;
     }
     state.inferencers.resolve(provider)?;
@@ -2948,8 +2949,14 @@ async fn responses_stateful(state: &AppState, body: &Value, model: &str, message
         t.get(&conv.id).unwrap_or(conv)
     };
 
-    // The model comes from the stored conversation, so no check on the request has seen it.
-    if let Err(e) = check_allowed(state, &conv.model) {
+    // Both come from the stored conversation, so no check on the request has seen them. The backend
+    // decides what runs: a `claude-resume` row starts `claude` whatever its model says.
+    let runs = match conv.backend.as_str() {
+        "claude-resume" => "claude-code",
+        "managed-agents" => "claude-agent",
+        _ => "",
+    };
+    if let Err(e) = check_allowed(state, runs).and_then(|()| check_allowed(state, &conv.model)) {
         return engine_err_response(e);
     }
     let options = body.get("options").cloned();

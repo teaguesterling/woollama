@@ -933,7 +933,7 @@ to stderr. woollama keeps neither. A caller sends `Authorization: Bearer <key>`.
 
 | Setting | Meaning |
 |---|---|
-| `allow` | Blocks of `inferencers.toml`, built-in providers, `claude-code` or `claude-agent`. The key gets no other model, on no path, and lists and errors do not name the others |
+| `allow` | Blocks of `inferencers.toml`, built-in providers, `claude-code` or `claude-agent`. The key gets no other model, on no path. For a key without `full`, lists and errors do not name the others |
 | `full = true` | Also the paths that run tools or show what other callers stored. See the next table |
 | `page = true` | Only the read-only device page. Needs `allow = []` |
 | `max_requests` | The next `POST` above it gets `429` with the code `key_busy`. A stream counts until its last byte |
@@ -948,15 +948,16 @@ Every path that is not in the table is closed to a key without `full`, also one 
 adds. The answer is `403` with the code `needs_full`. An inferencer that `allow` does not name gives
 `403` with `not_allowed`.
 
-Three things to know about `full`:
+Four things to know about `full`:
 
 - Pattern backends (fabric) and downstream MCP tools do not count as inferencers. A `full` key can use
   them all.
 - All `full` keys see the same stored conversations.
+- The device page and some errors show the names of all inferencers to a `full` key.
 - Give it to a person, not to a machine or an app.
 
-**While `woollamad` runs,** it looks at the file every 2 seconds. A new key works, and a removed key
-stops, without a restart. A request that already runs is not cut. The log says which file is in force:
+**While `woollamad` runs,** it looks at the file every 2 seconds, and reads a change when the file has been the
+same for half a second. A new key works, and a removed key stops, without a restart. A request that already runs is not cut. The log says which file is in force:
 
 ```text
 woollamad: clients.toml loaded sha256=<hash of the file> keys=2
@@ -970,14 +971,16 @@ woollamad: clients.toml NOT loaded, the old keys stay in force: <reason>
 - To put back an old version of the file can bring a stopped key back.
 - At start, a file with a mistake stops `woollamad`. `woollamad check-config` tells you before.
 
-Write the file in one step (write a new file, then rename it). `woollamad` can otherwise read a half
-of it.
+- `allow` may name a block that is new in `inferencers.toml`. The key loads at once; the new block itself
+  needs a restart.
+
+Write the file in one step (write a new file, then rename it), so that `woollamad` never sees a half.
 
 With this file, every TCP request needs a key, from the same machine too, and `woollamad` may listen on
 a network address. `WOOLLAMA_TOKEN` keeps working beside it, if it is set, and opens everything. The
 Unix socket needs no key.
 
-The [access log](environment.md) shows the client as `key=<name>`, and `key=shared` for `WOOLLAMA_TOKEN`.
+The access log (the line for each request on stderr) shows the client as `key=<name>`, and `key=shared` for `WOOLLAMA_TOKEN`.
 
 ### `slurm-licenses.json`
 
