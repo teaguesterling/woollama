@@ -508,19 +508,25 @@ pub struct OllamaBackend {
     client: reqwest::Client,
     base_url: String,
     keep_alive: Option<String>,
+    /// Seconds one `/api/generate` call may take. That call blocks until the model is resident,
+    /// so it is the load, and the client's fixed 30 s must not cut it off.
+    load_timeout: f64,
 }
 
 impl OllamaBackend {
     /// Build an `OllamaBackend` against `base_url` (trailing `/` trimmed). `keep_alive`
     /// is `None` for the built-in `"ollama"` name (Ollama's default applies) or
     /// `Some(...)` when resolved from a config `ProtocolSpec::Ollama { keep_alive }`.
-    pub fn new(base_url: String, keep_alive: Option<String>) -> OllamaBackend {
+    ///
+    /// `load_timeout` bounds each `/api/generate` call (the load or the unload). Other calls
+    /// (`/api/ps`) keep the client's 30 s.
+    pub fn new(base_url: String, keep_alive: Option<String>, load_timeout: f64) -> OllamaBackend {
         let client = reqwest::Client::builder()
             .redirect(woollama_engine::same_origin_redirects!())
             .timeout(Duration::from_secs_f64(30.0))
             .build()
             .expect("could not build the device HTTP client");
-        OllamaBackend { client, base_url: base_url.trim_end_matches('/').to_string(), keep_alive }
+        OllamaBackend { client, base_url: base_url.trim_end_matches('/').to_string(), keep_alive, load_timeout }
     }
 
     /// `POST {base}/api/generate` with `body`, mapped to the shared `PoolError::Device`
@@ -531,6 +537,7 @@ impl OllamaBackend {
         let r = self
             .client
             .post(url)
+            .timeout(Duration::from_secs_f64(self.load_timeout))
             .json(&body)
             .send()
             .await
@@ -1470,13 +1477,13 @@ impl PoolRegistry {
             let load_timeout = infs.iter().map(|i| i.load_timeout).fold(0.0f64, f64::max);
             let backend: Arc<dyn DeviceBackend> = match protocol_name {
                 "device" => Arc::new(RestBackend::device(url.clone(), headers, 0.5, load_timeout)),
-                "ollama" => Arc::new(OllamaBackend::new(url.clone(), None)),
+                "ollama" => Arc::new(OllamaBackend::new(url.clone(), None, load_timeout)),
                 other => match protocols.get(other) {
                     Some(engine::ProtocolSpec::Rest { running, start, stop }) => {
                         Arc::new(RestBackend::from_spec(&url, &headers, running, start, stop, 0.5, load_timeout))
                     }
                     Some(engine::ProtocolSpec::Ollama { keep_alive }) => {
-                        Arc::new(OllamaBackend::new(url.clone(), keep_alive.clone()))
+                        Arc::new(OllamaBackend::new(url.clone(), keep_alive.clone(), load_timeout))
                     }
                     None => {
                         eprintln!(
