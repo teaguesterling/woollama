@@ -128,3 +128,31 @@ async fn from_registry_resolves_config_ollama_and_forwards_keep_alive() {
         "configured keep_alive must be forwarded on the load body"
     );
 }
+
+// --- Test D: the load wait follows `load_timeout`, not a fixed 30 s ----------------
+
+/// Ollama's `/api/generate` blocks until the model is resident, so it is the load. Its wait must
+/// be the configured `load_timeout`. A fixed 30 s client timeout cut off slow loads (502
+/// "unreachable") whatever `load_timeout` said. A real 30 s wait is too slow for a test, so this
+/// checks the other direction: a short `load_timeout` must end a slower load early.
+#[tokio::test]
+async fn ollama_load_wait_is_bounded_by_load_timeout() {
+    let device = spawn_ollama();
+    device.set_generate_delay_ms(3000);
+
+    let mut inf = device_inferencer("device", device.base_url.clone(), Some("ollama".to_string()));
+    inf.load_timeout = 0.3;
+    let mut reg = engine::Registry::new();
+    reg.insert(inf);
+
+    let protocols: HashMap<String, engine::ProtocolSpec> = HashMap::new();
+    let pools = PoolRegistry::from_registry(&reg, &protocols);
+    let (manager, _gate) = pools.get("device").expect("pool built for 'device'");
+
+    let started = std::time::Instant::now();
+    let result = manager.ensure_loaded("qwen3:8b", None).await;
+    let waited = started.elapsed();
+
+    assert!(result.is_err(), "a load slower than load_timeout (0.3 s) must not succeed");
+    assert!(waited < std::time::Duration::from_millis(2000), "gave up after {waited:?}; load_timeout is 0.3 s");
+}

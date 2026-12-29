@@ -44,6 +44,8 @@ struct Inner {
     loaded: BTreeSet<String>,
     fail_start: bool,
     fail_stop: bool,
+    /// Ollama mock only: how long `POST /api/generate` waits before it answers.
+    generate_delay_ms: u64,
 }
 
 /// Handle to a spawned mock management backend.
@@ -84,6 +86,11 @@ impl MockHandle {
 
     pub fn set_fail_stop(&self, fail: bool) {
         self.inner.lock().unwrap().fail_stop = fail;
+    }
+
+    /// Make the Ollama mock's `/api/generate` answer only after `ms` milliseconds (a slow load).
+    pub fn set_generate_delay_ms(&self, ms: u64) {
+        self.inner.lock().unwrap().generate_delay_ms = ms;
     }
 }
 
@@ -295,6 +302,12 @@ async fn ollama_handler(
     let headers_all: Vec<(String, String)> =
         headers.iter().map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string())).collect();
     let recorded_headers: HashMap<String, String> = headers_all.iter().cloned().collect();
+
+    // Sleep before the lock is taken: a std guard must not be held across an await.
+    let delay_ms = state.inner.lock().unwrap().generate_delay_ms;
+    if delay_ms > 0 && method == Method::POST && path_only == "/api/generate" {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    }
 
     let mut inner = state.inner.lock().unwrap();
     inner.requests.push(RecordedRequest {
